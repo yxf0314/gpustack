@@ -253,6 +253,8 @@ class Config(WorkerConfig, BaseSettings):
     update_check_url: Optional[str] = None
     ota_server_url: Optional[str] = None
     model_catalog_file: Optional[str] = None
+    assistant_provider_id: Optional[int] = None
+    assistant_model: Optional[str] = None
     enable_cors: bool = False
     allow_origins: Optional[List[str]] = ['*']
     allow_credentials: bool = False
