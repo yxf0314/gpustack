@@ -294,6 +294,30 @@ def test_proposal_uses_current_gpu_capacity_without_creating_model(
     }
 
 
+def test_proposal_preserves_requested_backend_version(assistant_api):
+    client, state = assistant_api
+    state.replies.extend(
+        [
+            _tool(
+                "propose_deployment",
+                cluster_id=1,
+                repo_id="Qwen/Qwen3-0.6B",
+                backend_version="0.33.0",
+            ),
+            {"content": "Done"},
+        ]
+    )
+    chat = {
+        "messages": [
+            {"role": "user", "content": "Deploy Qwen/Qwen3-0.6B with vLLM 0.33.0"}
+        ]
+    }
+    response = client.post("/v2/assistant/chat", headers=_COOKIE, json=chat)
+    assert response.status_code == 200
+    (action,) = response.json()["actions"]
+    assert action["payload"]["backend_version"] == "0.33.0"
+
+
 def test_resources_report_gpu_name_used_and_available_memory(assistant_api):
     client, state = assistant_api
     state.gpu_used_gib = 4.2
