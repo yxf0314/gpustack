@@ -3,11 +3,12 @@
 import math
 from typing import Annotated, Any, Dict
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import ValidationError
 from sqlalchemy import delete, func
 from sqlmodel import select
 
+from gpustack.api.management_audit import ManagementAudit
 from gpustack.api.exceptions import (
     BadRequestException,
     ConflictException,
@@ -169,22 +170,29 @@ async def rollback_model(
     ctx: TenantContextDep,
     id: int,
     body: ModelRollbackRequest,
+    request: Request = None,
 ) -> ModelPublic:
     from gpustack.routes.models import save_model_update
 
-    model = await lock_model(session, ctx, id)
-    await ensure_baseline(session, model)
-    target = await _find_revision(session, id, body.target_revision, for_update=True)
-    # Identity, access settings and retention always come from the live resource.
-    data = model.model_dump(include=set(ModelUpdate.model_fields))
-    data.update(_rollback_spec(model, target.spec))
-    try:
-        model_in = ModelUpdate.model_validate(data)
-    except ValidationError:
-        raise BadRequestException(
-            message="Historical deployment configuration is invalid"
-        ) from None
-    return await save_model_update(session, ctx, model, model_in)
+    with ManagementAudit(
+        ctx, "model.rollback", request, id, target_revision=body.target_revision
+    ) as audit:
+        model = await lock_model(session, ctx, id)
+        audit.bind_owner(model)
+        await ensure_baseline(session, model)
+        target = await _find_revision(
+            session, id, body.target_revision, for_update=True
+        )
+        # Identity, access settings and retention always come from the live resource.
+        data = model.model_dump(include=set(ModelUpdate.model_fields))
+        data.update(_rollback_spec(model, target.spec))
+        try:
+            model_in = ModelUpdate.model_validate(data)
+        except ValidationError:
+            raise BadRequestException(
+                message="Historical deployment configuration is invalid"
+            ) from None
+        return await save_model_update(session, ctx, model, model_in, audit=audit)
 
 
 @router.delete("/{id}/revisions/{revision}", status_code=204)
