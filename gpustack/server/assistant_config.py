@@ -2,12 +2,20 @@
 
 from itertools import groupby
 import shlex
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
 from gpustack.schemas.inference_backend import canonical_builtin_backend_name
-from gpustack.schemas.models import ModelUpdate, RoleSpec
+from gpustack.schemas.models import (
+    GatherStrategyEnum,
+    KVCacheModeEnum,
+    ModelUpdate,
+    PDModeEnum,
+    RoleNameEnum,
+    SourceEnum,
+    SpeculativeAlgorithmEnum,
+)
 from gpustack.utils.command import flatten_to_argv, is_parameter_key, safe_split
 
 # Runtime command and image overrides belong in the deployment form.
@@ -15,29 +23,92 @@ _CONFIG_FIELDS = (
     "backend backend_version placement_strategy gpu_selector gpu_type_selector "
     "worker_selector distributed_inference_across_workers cpu_offloading "
     "restart_on_error native_anthropic_api extended_kv_cache speculative_config "
-    "scaling_schedule disaggregation gather categories lora_list"
-).split()
-_ROLE_FIELDS = (
-    "replicas backend backend_version gpu_selector gpu_type_selector "
-    "worker_selector extended_kv_cache speculative_config env_mode "
-    "dependencies resources"
+    "categories"
 ).split()
 
 
-def _fields(schema, keys):
-    return {
-        key: (Optional[schema.model_fields[key].annotation], None)
-        for key in keys
-        if key in schema.model_fields
-    }
-
-
-class ConfigEdits(BaseModel):
+class _Edit(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+
+class GPUSelectorEdit(_Edit):
+    gpu_ids: Optional[list[str]] = None
+    gpus_per_replica: Optional[int] = None
+
+
+class GPUTypeSelectorEdit(_Edit):
+    type: Optional[str] = None
+    accelerator_sliced_memory_percentage: Optional[int] = None
+    accelerator_sliced_cores_percentage: Optional[int] = None
+    accelerator_partitioned_profile: Optional[str] = None
+
+
+class CacheEdit(_Edit):
+    enabled: Optional[bool] = None
+    mode: Optional[KVCacheModeEnum] = None
+    cache_service_id: Optional[int] = None
+    ram_ratio: Optional[float] = None
+    ram_size: Optional[int] = None
+    chunk_size: Optional[int] = None
+
+
+class SpeculativeEdit(_Edit):
+    enabled: Optional[bool] = None
+    algorithm: Optional[SpeculativeAlgorithmEnum] = None
+    draft_model: Optional[str] = None
+    num_draft_tokens: Optional[int] = None
+    ngram_min_match_length: Optional[int] = None
+    ngram_max_match_length: Optional[int] = None
+
+
+class ScalingRuleEdit(_Edit):
+    start_cron: Optional[str] = None
+    duration_seconds: Optional[int] = None
+    replicas: int = Field(ge=0)
+    name: Optional[str] = None
+
+
+class ScalingScheduleEdit(_Edit):
+    enabled: Optional[bool] = None
+    paused: Optional[bool] = None
+    baseline_replicas: Optional[int] = None
+    rules: Optional[list[ScalingRuleEdit]] = None
+
+
+class DisaggregationEdit(_Edit):
+    mode: Optional[PDModeEnum] = None
+    vendor: Optional[str] = None
+    readiness: Optional[Literal["any_per_role", "all"]] = None
+    kv_load_failure_policy: Optional[Literal["fail", "recompute"]] = None
+
+
+class GatherEdit(_Edit):
+    strategy: Optional[GatherStrategyEnum] = None
+    layer: Optional[str] = None
+
+
+class LoraEdit(_Edit):
+    lora_name: str
+    lora_repo_name: Optional[str] = None
+    source: Optional[SourceEnum] = None
+    huggingface_filename: Optional[str] = None
+    model_scope_file_path: Optional[str] = None
+    local_path: Optional[str] = None
+
+
+class RoleResourcesEdit(_Edit):
+    cpu: Optional[float] = None
+    memory: Optional[int] = Field(default=None, description="Bytes")
+
+
+class ConfigEdits(_Edit):
+    gpu_selector: Optional[GPUSelectorEdit] = None
+    gpu_type_selector: Optional[GPUTypeSelectorEdit] = None
+    extended_kv_cache: Optional[CacheEdit] = None
+    speculative_config: Optional[SpeculativeEdit] = None
     parameters: dict[str, Optional[list[str]]] = Field(
         default_factory=dict,
-        description="Flag name including dashes to argv values. [] sets a switch; null removes the flag.",
+        description="Flag to argv values. [] sets a switch; null removes the flag.",
     )
     env: dict[str, Optional[str]] = Field(
         default_factory=dict,
@@ -45,20 +116,35 @@ class ConfigEdits(BaseModel):
     )
 
 
-RoleEdits = create_model(
-    "RoleEdits", __base__=ConfigEdits, **_fields(RoleSpec, _ROLE_FIELDS)
-)
+class RoleEdits(ConfigEdits):
+    replicas: Optional[int] = Field(default=None, ge=1)
+    backend: Optional[str] = None
+    backend_version: Optional[str] = None
+    worker_selector: Optional[dict[str, str]] = None
+    env_mode: Optional[Literal["merge", "replace"]] = None
+    dependencies: Optional[list[str]] = None
+    resources: Optional[RoleResourcesEdit] = None
+
+
+class _DeploymentEdits(ConfigEdits):
+    scaling_schedule: Optional[ScalingScheduleEdit] = None
+    disaggregation: Optional[DisaggregationEdit] = None
+    gather: Optional[GatherEdit] = None
+    lora_list: Optional[list[LoraEdit]] = None
+    roles: Optional[dict[RoleNameEnum, Optional[RoleEdits]]] = Field(
+        default=None,
+        description="prefill, decode, router. Null value removes a role.",
+    )
+
+
 DeploymentEdits = create_model(
     "DeploymentEdits",
-    __base__=ConfigEdits,
-    **_fields(ModelUpdate, _CONFIG_FIELDS),
-    roles=(
-        Optional[dict[str, Optional[RoleEdits]]],
-        Field(
-            default=None,
-            description="Role name to partial role settings. Null removes that role.",
-        ),
-    ),
+    __base__=_DeploymentEdits,
+    **{
+        key: (Optional[ModelUpdate.model_fields[key].annotation], None)
+        for key in _CONFIG_FIELDS
+        if key not in ConfigEdits.model_fields
+    },
 )
 
 
@@ -164,6 +250,13 @@ def _parameters_by_flag(parameters):
     return result
 
 
+def merge_deployment_parameters(defaults, parameters, edits):
+    """Keep catalog flags the deployment did not replace or remove."""
+    overrides = dict.fromkeys(_parameters_by_flag(parameters))
+    overrides.update(dict.fromkeys(edits))
+    return _patch_parameters(defaults, overrides) + (parameters or [])
+
+
 def describe_parameter_changes(current: dict, patch: dict) -> list[dict]:
     def compare(previous, next_value, role=None):
         before = _parameters_by_flag(previous.get("backend_parameters"))
@@ -255,17 +348,3 @@ def mask_model_env(value):
             for key, item in value.items()
         }
     return value
-
-
-def redact_evaluation_messages(result, model):
-    values = {
-        value
-        for env in [model.env, *(role.env for role in model.roles or [])]
-        for value in (env or {}).values()
-        if value
-    }
-    for field in ("compatibility_messages", "scheduling_messages"):
-        for index, message in enumerate(result.get(field) or []):
-            for value in sorted(values, key=len, reverse=True):
-                message = message.replace(value, "••••••")
-            result[field][index] = message

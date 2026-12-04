@@ -4,10 +4,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from gpustack.schemas.models import ModelCreate
 
-DEFAULT_CONTEXT_MESSAGES = 6
+DEFAULT_CONTEXT_MESSAGES = 10
 MAX_CONTEXT_MESSAGES = 100
-DEFAULT_TOOL_ROUNDS = 5
-MAX_TOOL_ROUNDS = 10
+DEFAULT_TOOL_ROUNDS = 8
+MAX_TOOL_ROUNDS = 12
 MAX_IMAGE_URL_LENGTH = 2_800_000
 
 

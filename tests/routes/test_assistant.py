@@ -2,6 +2,7 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -9,15 +10,30 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 import httpx
 import pytest
+import yaml
 
 from gpustack.api import tenant
 from gpustack.api.auth import get_current_user, inference_scope
-from gpustack.api.exceptions import UnauthorizedException, register_handlers
-from gpustack.routes import model_evaluations, model_instances, models, openai
+from gpustack.api.exceptions import (
+    BadRequestException,
+    UnauthorizedException,
+    register_handlers,
+)
+from gpustack.routes import (
+    inference_backend,
+    model_evaluations,
+    model_instances,
+    models,
+    openai,
+    pd_modes,
+)
 from gpustack.routes import assistant as assistant_routes
 from gpustack.routes.routes import management_router
 from gpustack.schemas.api_keys import PermissionScope
 from gpustack.schemas.assistant import AssistantChatRequest
+from gpustack.schemas.clusters import Cluster
+from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+from gpustack.schemas.model_sets import ModelSpec
 from gpustack.schemas.model_provider import (
     BedrockConfig,
     ClaudeConfig,
@@ -42,13 +58,13 @@ _PROVIDER = {"source": "provider", "provider_id": 1, "model": "selected-qwen3"}
 _DEPLOYMENT = {"source": "deployment", "model_id": 7, "model": "demo/deployed-qwen3"}
 
 
-def _tool(name, **arguments):
+def _tool(tool_name, **arguments):
     return {
         "tool_calls": [
             {
                 "id": "tool-1",
                 "type": "function",
-                "function": {"name": name, "arguments": json.dumps(arguments)},
+                "function": {"name": tool_name, "arguments": json.dumps(arguments)},
             }
         ]
     }
@@ -73,8 +89,140 @@ def _mock_evaluation(monkeypatch, state):
     monkeypatch.setattr(
         model_evaluations.Cluster,
         "one_by_id",
-        AsyncMock(return_value=SimpleNamespace(id=1, owner_principal_id=10)),
+        AsyncMock(
+            return_value=SimpleNamespace(id=1, owner_principal_id=10, deleted_at=None)
+        ),
     )
+
+
+def _mount_resource_fixtures(app, state):
+    # Fixtures for deployment-capacity evidence. Model reads use the production routers.
+    @app.get("/v2/clusters")
+    async def clusters(mine: bool = False, perPage: int = 5):
+        state.resource_queries.append(("clusters", mine, perPage))
+        return _page(
+            *(
+                {"id": cluster_id, "name": f"cluster-{cluster_id}"}
+                for cluster_id in (1, 2)
+                if not mine or cluster_id in state.managed_clusters
+            )
+        )
+
+    @app.get("/v2/clusters/{cluster_id}")
+    async def cluster(cluster_id: int):
+        if cluster_id == 99:
+            raise BadRequestException(
+                message="Select another cluster; api_key=private-key"
+            )
+        return {"id": cluster_id, "name": f"cluster-{cluster_id}"}
+
+    @app.get("/v2/workers")
+    async def workers(cluster_id: int = 1, perPage: int = 5):
+        state.resource_queries.append(("workers", cluster_id, perPage))
+        return _page(
+            {
+                "id": 3,
+                "state": state.worker_state,
+                "cluster_id": cluster_id,
+                "labels": {"rack": "r1"},
+                "status": {
+                    "cpu": {"total": 64},
+                    "memory": {"total": 128 * 1024**3, "used": 32 * 1024**3},
+                },
+            }
+        )
+
+    @app.get("/v2/gpu-devices")
+    async def gpus(cluster_id: int = 1, perPage: int = 5):
+        state.resource_queries.append(("gpus", cluster_id, perPage))
+        gib = 1024**3
+        return _page(
+            *(
+                {
+                    "id": f"{cluster_id}-{index}",
+                    "name": state.gpu_name,
+                    "vendor": "NVIDIA",
+                    "type": "cuda",
+                    "index": index,
+                    "worker_id": 3,
+                    "worker_name": "fixture",
+                    "cluster_id": cluster_id,
+                    "compute_capability": state.compute_capability,
+                    "arch_family": (
+                        "Ampere" if state.compute_capability == "8.0" else "Ada"
+                    ),
+                    "runtime_version": "12.8",
+                    "memory": {
+                        "total": 16 * gib,
+                        "used": int(state.gpu_used_gib * gib),
+                        "allocated": 2 * gib,
+                    },
+                }
+                for index in range(min(state.gpu_count, perPage))
+            )
+        )
+
+
+def _mount_deployment_fixtures(app, state):
+    app.get("/v2/model-sets")(_catalog_fixture)
+
+    @app.get("/v2/model-sets/12/specs")
+    async def catalog_specs(cluster_id: int, perPage: int):
+        assert cluster_id == 1
+        assert perPage == 50
+        return _page(*state.catalog_specs)
+
+    @app.get("/v2/clusters/1/topology")
+    async def topology():
+        return {
+            "layers": [
+                {"id": "rack", "name": "rack", "active": True, "domains": 1},
+                {"id": "zone", "name": "zone", "active": False},
+            ],
+            "tree": {"children": [{"layer": "rack", "name": "r1", "gpus": 8}]},
+        }
+
+    @app.get("/v2/cache-services")
+    async def cache_services(cluster_id: int = 1, id: int = None):
+        return _page(
+            *(
+                service
+                for service in state.cache_services
+                if service["cluster_id"] == cluster_id
+                and (id is None or service["id"] == id)
+            )
+        )
+
+    @app.get("/v2/cache-services/8/instances")
+    async def cache_instances():
+        return _page({"state": "running"}, {"state": "starting"})
+
+    @app.get("/v2/model-files")
+    async def model_files(search: str, worker_id: int, perPage: int):
+        assert (search, worker_id, perPage) == ("gguf", 3, 20)
+        return _page(
+            {
+                "id": 45,
+                "source": "local_path",
+                "local_path": "/models/fixture.gguf",
+                "worker_id": 3,
+                "state": "ready",
+                "size": 1024,
+                "resolved_paths": ["/internal/other/path"],
+            }
+        )
+
+    @app.get("/v2/models")
+    async def model_list(search: str = ""):
+        return _page(
+            *({"name": name} for name in state.conflicting_models if search in name)
+        )
+
+    @app.get("/v2/model-routes")
+    async def model_route_list(search: str = ""):
+        return _page(
+            *({"name": name} for name in state.conflicting_routes if search in name)
+        )
 
 
 @pytest.fixture
@@ -102,6 +250,15 @@ def assistant_api(monkeypatch):
         replies=[],
         worker_state="ready",
         gpu_used_gib=9,
+        gpu_count=1,
+        gpu_name="NVIDIA GeForce RTX 4080 SUPER",
+        compute_capability="8.9",
+        managed_clusters={1, 2},
+        conflicting_models=set(),
+        conflicting_routes=set(),
+        resource_queries=[],
+        catalog_specs=[],
+        cache_services=[],
     )
     session = AsyncMock()
     user = SimpleNamespace(kind=PrincipalType.USER, id=5, is_admin=False)
@@ -150,40 +307,8 @@ def assistant_api(monkeypatch):
         )
         return await next_handler(request)
 
-    # Fixtures for deployment-capacity evidence. Model reads use the production routers.
-    @app.get("/v2/clusters")
-    async def clusters():
-        return _page({"id": 1, "name": "demo-cluster"})
-
-    @app.get("/v2/clusters/1")
-    async def cluster():
-        return {"name": "demo-cluster"}
-
-    @app.get("/v2/workers")
-    async def workers(cluster_id: int = 1):
-        assert cluster_id == 1
-        return _page({"id": 3, "state": state.worker_state})
-
-    @app.get("/v2/gpu-devices")
-    async def gpus(cluster_id: int = 1):
-        assert cluster_id == 1
-        gib = 1024**3
-        return _page(
-            {
-                "id": "fixture:cuda:0",
-                "name": "NVIDIA GeForce RTX 4080 SUPER",
-                "type": "cuda",
-                "worker_id": 3,
-                "memory": {
-                    "total": 16 * gib,
-                    "used": int(state.gpu_used_gib * gib),
-                    "allocated": 2 * gib,
-                },
-            }
-        )
-
-    app.get("/v2/model-sets")(_catalog_fixture)
-
+    _mount_resource_fixtures(app, state)
+    _mount_deployment_fixtures(app, state)
     app.include_router(management_router)
     _mock_evaluation(monkeypatch, state)
 
@@ -456,6 +581,13 @@ def test_unsupported_provider_config_is_not_called(assistant_api, monkeypatch):
     assert not state.provider_requests
 
 
+def test_probe_accepts_get_resources_options(assistant_api):
+    client, state = assistant_api
+    state.replies = [_tool("get_resources", deployable_only=False)]
+    response = client.post("/v2/assistant/test", headers=_COOKIE, json=_PROVIDER)
+    assert response.status_code == 204
+
+
 @pytest.mark.parametrize(
     "reply", [{"content": "OK"}, _tool("get_resources", extra=True)]
 )
@@ -706,7 +838,8 @@ def test_proposal_evaluates_the_exact_payload_without_creating_model(
     }
 
 
-def test_proposal_preserves_requested_backend_version(assistant_api):
+@pytest.mark.parametrize("config", [{}, {"backend": "sglang"}])
+def test_proposal_preserves_requested_backend_version(assistant_api, config):
     client, state = assistant_api
     state.replies.extend(
         [
@@ -715,6 +848,7 @@ def test_proposal_preserves_requested_backend_version(assistant_api):
                 cluster_id=1,
                 repo_id="Qwen/Qwen3-0.6B",
                 backend_version="0.33.0",
+                config=config,
             ),
             {"content": "Done"},
         ]
@@ -728,6 +862,7 @@ def test_proposal_preserves_requested_backend_version(assistant_api):
     assert response.status_code == 200
     (action,) = response.json()["actions"]
     assert action["payload"]["backend_version"] == "0.33.0"
+    assert action["payload"]["backend"] == ("SGLang" if config else "vLLM")
 
 
 def test_resources_report_gpu_name_used_and_available_memory(assistant_api):
@@ -754,7 +889,9 @@ def test_evaluation_uses_a_visible_cluster_without_creating_model(
     monkeypatch.setattr(
         model_evaluations.Cluster,
         "one_by_id",
-        AsyncMock(return_value=SimpleNamespace(id=1, owner_principal_id=10)),
+        AsyncMock(
+            return_value=SimpleNamespace(id=1, owner_principal_id=10, deleted_at=None)
+        ),
     )
     state.replies.extend(
         [
@@ -776,7 +913,7 @@ def test_evaluation_uses_a_visible_cluster_without_creating_model(
 @pytest.mark.parametrize("rounds", [None, 1, 3])
 def test_chat_bounds_tool_rounds(assistant_api, rounds):
     client, state = assistant_api
-    limit = rounds or 5
+    limit = rounds or 8
     state.replies.extend(
         [_tool("unknown")] * limit
         + [{"content": '<｜｜DSML｜｜ invoke name="get_resources"'}]
@@ -1200,22 +1337,22 @@ def test_context_window_with_prior_log_attachment(assistant_api, monkeypatch):
         owner_principal_id=10,
     )
     monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=instance))
-    history = [{"role": "user", "content": str(index)} for index in range(8)]
-    history[1]["images"] = ["data:image/png;base64,QQ=="]
-    history[1]["evidence"] = {
+    history = [{"role": "user", "content": str(index)} for index in range(12)]
+    history[5]["images"] = ["data:image/png;base64,QQ=="]
+    history[5]["evidence"] = {
         "instance_id": 7,
         "excerpt": "original log evidence",
         "captured_at": "2026-12-03T00:00:00Z",
     }
-    for limit, expected in [(None, 6), (7, 7), (1, 1)]:
+    for limit, expected in [(None, 10), (7, 7), (1, 1)]:
         state.replies = [{"content": "Answer"}]
         chat = {"messages": history, **({"context_messages": limit} if limit else {})}
         response = client.post("/v2/assistant/chat", headers=_COOKIE, json=chat)
         assert response.status_code == 200, response.text
         messages = state.provider_requests[-1]["messages"][1:]
         assert len(messages) == expected
-        assert ("original log evidence" in json.dumps(messages)) == (limit == 7)
-        assert ("image_url" in json.dumps(messages)) == (limit == 7)
+        assert ("original log evidence" in json.dumps(messages)) == (limit != 1)
+        assert ("image_url" in json.dumps(messages)) == (limit != 1)
     for invalid in (0, 101, 1.5, "6", True):
         assert (
             client.post(
@@ -1689,33 +1826,667 @@ def test_unexpected_assistant_stream_error_logs_safe_stack(
     assert "private group text" not in caplog.text
 
 
-def test_deployed_tool_schema_preserves_write_fields_with_bounded_prompt_size():
-    body = assistant.Assistant._completion_body(
-        _DEPLOYMENT["model"], [], list(assistant._TOOLS), None
+def test_all_providers_share_a_bounded_tool_schema():
+    tool_names = list(assistant._TOOLS)
+    local = assistant.Assistant._completion_body("qwen3", [], tool_names, None)
+    external = assistant.Assistant._completion_body(
+        "openai-model", [], tool_names, OpenAIConfig(type="openai")
     )
-    deployment_tools = {
-        tool["function"]["name"]: tool["function"]["parameters"]
-        for tool in body["tools"]
-    }
-    assert set(deployment_tools) == set(assistant._TOOLS)
-    assert len(json.dumps(deployment_tools, separators=(",", ":"))) < 14_000
-    update = deployment_tools["propose_model_change"]["properties"]
-    assert "description" in update
-    config = update["config"]["properties"]
-    assert {
-        "parameters",
-        "env",
-        "scaling_schedule",
-        "disaggregation",
-        "roles",
-    } <= config.keys()
-    role = config["roles"]["additionalProperties"]["anyOf"][0]["properties"]
-    assert {"parameters", "env", "replicas", "backend_version"} <= role.keys()
-    with pytest.raises(ValueError):
-        assistant._ModelChange.model_validate(
-            {
-                "model_id": 7,
-                "operation": "update",
-                "config": {"roles": {"decode": {"replicas": "wrong"}}},
-            }
+    assert local["tools"] == external["tools"]
+    assert local["max_tokens"] >= 2048
+    assert len(json.dumps(local["tools"], separators=(",", ":")).encode()) < 17_000
+
+    def dereference(root, field):
+        if "$ref" in field:
+            return root["$defs"][field["$ref"].split("/")[-1]]
+        return field
+
+    for schema in (
+        tool["function"]["parameters"]
+        for tool in local["tools"]
+        if tool["function"]["name"]
+        in (
+            "evaluate_deployment",
+            "propose_deployment",
+            "propose_model_change",
         )
+    ):
+        config = schema["properties"]["config"]["properties"]
+        assert {
+            "parameters",
+            "env",
+            "scaling_schedule",
+            "disaggregation",
+            "roles",
+        } <= config.keys()
+        gpu = dereference(schema, config["gpu_selector"])
+        assert gpu["properties"]["gpu_ids"]["items"]["type"] == "string"
+        mode = config["disaggregation"]["properties"]["mode"]
+        assert mode["type"] == "string"
+        assert set(mode["enum"]) == {
+            "vllm-nixl",
+            "vllm-mooncake",
+            "sglang-mooncake",
+            "sglang-nixl",
+            "vllm-ascend-mooncake",
+            "custom",
+        }
+        strategy = config["gather"]["properties"]["strategy"]
+        assert strategy["type"] == "string"
+        assert set(strategy["enum"]) == {
+            "MustGather",
+            "PreferGather",
+        }
+        roles = config["roles"]
+        assert roles["propertyNames"]["type"] == "string"
+        assert set(roles["propertyNames"]["enum"]) == {"prefill", "decode", "router"}
+        role = roles["additionalProperties"]["properties"]
+        assert {
+            "parameters",
+            "env",
+            "replicas",
+            "backend_version",
+            "resources",
+        } <= role.keys()
+        assert '{"type":"object"}' not in json.dumps(schema, separators=(",", ":"))
+
+
+def _chat_tools(assistant_api, *calls, explanation="Prepared a proposal.", chat=_CHAT):
+    client, state = assistant_api
+    state.replies = [*calls, {"content": explanation}]
+    response = client.post("/v2/assistant/chat", headers=_COOKIE, json=chat)
+    assert response.status_code == 200, response.text
+    results = [
+        json.loads(message["content"])
+        for message in state.provider_requests[-1]["messages"]
+        if message["role"] == "tool"
+    ]
+    return response.json(), results
+
+
+def test_resources_scope_preserves_eight_cards_and_hardware(assistant_api):
+    _, state = assistant_api
+    state.gpu_count = 8
+    state.managed_clusters = {2}
+    _, (fleet, scoped) = _chat_tools(
+        assistant_api, _tool("get_resources"), _tool("get_resources", cluster_id=2)
+    )
+    assert {c["id"]: c["deployable"] for c in fleet["clusters"]["items"]} == {
+        1: False,
+        2: True,
+    }
+    assert scoped["clusters"]["items"][0]["deployable"]
+    assert ("workers", 2, 100) in state.resource_queries
+    assert ("gpus", 2, 200) in state.resource_queries
+    assert scoped["workers"]["items"][0]["ram_free_gib"] == 96
+    assert scoped["workers"]["items"][0]["labels"] == {"rack": "r1"}
+    assert len(scoped["gpus"]["items"]) == 8
+    last = scoped["gpus"]["items"][-1]
+    assert (
+        last["gpu_id"],
+        last["vendor"],
+        last["compute_capability"],
+        last["arch_family"],
+    ) == (
+        "fixture:cuda:7",
+        "NVIDIA",
+        "8.9",
+        "Ada",
+    )
+
+
+def test_catalog_unnamed_spec_is_selectable_and_env_is_projected(assistant_api):
+    _, state = assistant_api
+    path = Path(assistant.__file__).parents[1] / "assets/model-catalog.yaml"
+    spec = ModelSpec.model_validate(
+        yaml.safe_load(path.read_text())["model_sets"][0]["specs"][1]
+    )
+    assert spec.name is None
+    state.catalog_specs = [spec.model_dump(mode="json", exclude_unset=True)]
+    state.catalog_specs[0]["env"] = {"OMP_NUM_THREADS": "sensitive-catalog-env"}
+    response, (rows, missing, result) = _chat_tools(
+        assistant_api,
+        _tool("get_catalog_specs", model_set_id=12, cluster_id=1),
+        _tool("evaluate_deployment", cluster_id=1, model_set_id=12),
+        _tool(
+            "propose_deployment",
+            cluster_id=1,
+            model_set_id=12,
+            spec_index=0,
+            config={"parameters": {"--max-model-len": ["1024"]}},
+        ),
+    )
+    (row,) = rows["items"]
+    assert row["spec_index"] == 0 and row["name"] is None
+    assert (
+        row["mode"] == "standard"
+        and row["backend_parameters"] == spec.backend_parameters
+    )
+    assert row["env_keys"] == ["OMP_NUM_THREADS"] and "env" not in row
+    assert "spec_index" in missing["error"] and "standard" in missing["error"]
+    assert result["requires_confirmation"]
+    payload = response["actions"][0]["payload"]
+    assert payload["huggingface_repo_id"] == spec.huggingface_repo_id
+    assert payload["backend_parameters"] == [
+        "--reasoning-parser=deepseek_r1",
+        "--max-model-len=1024",
+    ]
+    assert "sensitive-catalog-env" not in json.dumps(state.provider_requests)
+
+
+def test_authoritative_deployment_reads_and_parallel_limit(assistant_api, monkeypatch):
+    _, state = assistant_api
+    backend = InferenceBackend(
+        backend_name="router-custom",
+        backend_source="custom",
+        default_version="v1",
+        default_env={"ROUTER_SECRET": "private-backend-env"},
+        version_configs=VersionConfigDict.model_validate(
+            {
+                "v1": {"image_name": "router:1", "run_command": "private-script"},
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        inference_backend.Worker, "all_by_fields", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(
+        inference_backend.RunnerOverrideEntry, "all", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(
+        inference_backend,
+        "_fetch_visible_backend_rows",
+        AsyncMock(return_value=[backend]),
+    )
+    monkeypatch.setattr(pd_modes, "cluster_vendors", AsyncMock(return_value={"nvidia"}))
+    state.cache_services = [
+        {
+            "id": 8,
+            "name": "cache",
+            "cluster_id": 1,
+            "provider_name": "LMCache",
+            "state": "ready",
+            "config": {"password": "private-cache-password"},
+        },
+    ]
+    calls = [
+        _tool("resolve_pd_modes", cluster_id=1, backend="vLLM", vendor="nvidia"),
+        _tool("get_inference_backends", cluster_id=1, backend_name="router-custom"),
+        _tool("get_cluster_topology", cluster_id=1),
+        _tool("get_cache_services", cluster_id=1),
+        _tool("get_model_files", search="gguf", worker_id=3),
+        _tool("get_deployment_guide", topic="pd_disaggregation"),
+        _tool("get_resources"),
+    ]
+    parallel = []
+    for i, call in enumerate(calls):
+        invocation = call["tool_calls"][0]
+        invocation["id"] = f"read-{i}"
+        parallel.append(invocation)
+    _, (pd, backends, topology, caches, files, guide, capped) = _chat_tools(
+        assistant_api, {"tool_calls": parallel}
+    )
+    nixl = next(mode for mode in pd["modes"] if mode["name"] == "vllm-nixl")
+    assert nixl["has_managed_router"] and nixl["router_protocol"] == "two_hop"
+    assert nixl["membership_update"] and nixl["tunable_args"]
+    assert "--prefill" in nixl["platform_owned_flags"]
+    assert not next(mode for mode in pd["modes"] if mode["name"] == "custom")[
+        "has_managed_router"
+    ]
+    assert backends["items"][0]["versions"] == ["v1"]
+    assert [layer["id"] for layer in topology["layers"]] == ["rack"]
+    assert topology["domains"][0]["gpus"] == 8 and "node" in topology["hint"]
+    assert caches["items"][0]["ready_instances"] == 1
+    assert files["items"][0]["local_path"] == "/models/fixture.gguf"
+    assert "roles.router" in guide["guide"]
+    assert "Too many tool calls" in capped["error"]
+    request_text = json.dumps(state.provider_requests)
+    for private in (
+        "private-backend-env",
+        "private-script",
+        "private-cache-password",
+        "/internal/other/path",
+    ):
+        assert private not in request_text
+    for _, path, headers in state.api_requests[1:]:
+        assert headers["cookie"] == _COOKIE["Cookie"], path
+        assert headers["x-organization-id"] == "10", path
+
+
+@pytest.mark.parametrize(
+    "settings,expected",
+    [
+        (
+            {
+                "source": "model_scope",
+                "repo_id": "Qwen/Some-Model",
+                "filename": "Q4_K.gguf",
+            },
+            {
+                "model_scope_model_id": "Qwen/Some-Model",
+                "model_scope_file_path": "Q4_K.gguf",
+            },
+        ),
+        (
+            {"source": "local_path", "local_path": "/models/Model 3.gguf"},
+            {"local_path": "/models/Model 3.gguf"},
+        ),
+        (
+            {"repo_id": "Qwen/Some-Model", "filename": "Q4_K.gguf"},
+            {
+                "huggingface_repo_id": "Qwen/Some-Model",
+                "huggingface_filename": "Q4_K.gguf",
+            },
+        ),
+    ],
+)
+def test_deployment_source_name_and_replicas(assistant_api, settings, expected):
+    result, _ = _chat_tools(
+        assistant_api,
+        _tool(
+            "propose_deployment",
+            cluster_id=1,
+            name="custom-name",
+            replicas=2,
+            backend="vllm",
+            **settings,
+        ),
+    )
+    payload = result["actions"][0]["payload"]
+    assert (
+        payload["name"] == "custom-name"
+        and payload["replicas"] == 2
+        and payload["backend"] == "vLLM"
+    )
+    assert {key: payload[key] for key in expected} == expected
+
+
+@pytest.mark.parametrize(
+    "router",
+    [
+        {},
+        {
+            "backend": "gateway-custom",
+            "backend_version": "r1",
+            "parameters": {"--log-level": ["info"]},
+            "resources": {"cpu": 3, "memory": 4294967296},
+        },
+    ],
+)
+def test_managed_pd_requires_explicit_router_and_preserves_its_settings(
+    assistant_api, router
+):
+    config = {
+        "disaggregation": {"mode": "vllm-nixl"},
+        "roles": {"prefill": {"replicas": 2}, "decode": {"replicas": 1}},
+    }
+    args = {"cluster_id": 1, "repo_id": "Qwen/Qwen3-0.6B"}
+    response, (evaluation, refused, accepted) = _chat_tools(
+        assistant_api,
+        _tool("evaluate_deployment", **args, config=config),
+        _tool("propose_deployment", **args, config=config),
+        _tool(
+            "propose_deployment",
+            **args,
+            config={
+                **config,
+                "roles": {**config["roles"], "router": {"replicas": 1, **router}},
+            },
+        ),
+    )
+    assert (
+        evaluation["compatible"]
+        and "config.roles.router" in evaluation["preflight_warnings"][0]
+    )
+    assert (
+        refused["compatible"]
+        and "config.roles.router" in refused["preflight_errors"][0]
+    )
+    assert accepted["requires_confirmation"]
+    (action,) = response["actions"]
+    role = next(role for role in action["payload"]["roles"] if role["name"] == "router")
+    assert role.get("backend") == router.get("backend")
+    if router:
+        assert role["backend_version"] == "r1"
+        assert role["backend_parameters"] == ["--log-level=info"]
+        assert role["resources"] == router["resources"]
+
+
+def test_custom_pd_warns_and_catalog_parameters_do_not_override_pairing(assistant_api):
+    _, state = assistant_api
+    state.evaluate.return_value = [
+        {
+            "compatible": True,
+            "default_spec": {
+                "source": "huggingface",
+                "huggingface_repo_id": "Qwen/Qwen3-0.6B",
+                "backend_parameters": ["--tensor-parallel-size=8"],
+                "categories": ["llm"],
+            },
+        },
+    ]
+    response, (result,) = _chat_tools(
+        assistant_api,
+        _tool(
+            "propose_deployment",
+            cluster_id=1,
+            repo_id="Qwen/Qwen3-0.6B",
+            config={
+                "disaggregation": {"mode": "custom"},
+                "roles": {
+                    "prefill": {"parameters": {"--tensor-parallel-size": ["2"]}},
+                    "decode": {},
+                },
+            },
+        ),
+    )
+    assert "will not register" in result["preflight_warnings"][0]
+    payload = response["actions"][0]["payload"]
+    assert payload["backend_parameters"] == []
+    assert state.evaluate.await_args.kwargs["model_specs"][0].backend_parameters == []
+    assert payload["categories"] == ["llm"]
+    prefill, decode = payload["roles"]
+    assert prefill["backend_parameters"] == ["--tensor-parallel-size=2"]
+    assert not decode.get("backend_parameters")
+
+
+def test_default_catalog_flags_merge_and_final_payload_is_evaluated(assistant_api):
+    _, state = assistant_api
+
+    async def evaluate(*, model_specs, **kwargs):
+        return [
+            {
+                "compatible": True,
+                "default_spec": {
+                    "source": spec.source,
+                    "huggingface_repo_id": spec.huggingface_repo_id,
+                    "backend_parameters": spec.backend_parameters
+                    or [
+                        "--tool-call-parser=hermes",
+                        "--max-model-len=8192",
+                        "--enable-prefix-caching",
+                    ],
+                },
+            }
+            for spec in model_specs
+        ]
+
+    state.evaluate.side_effect = evaluate
+    response, _ = _chat_tools(
+        assistant_api,
+        _tool(
+            "propose_deployment",
+            cluster_id=1,
+            repo_id="Qwen/Qwen3-0.6B",
+            config={
+                "parameters": {
+                    "--max-model-len": ["1024"],
+                    "--enable-prefix-caching": None,
+                },
+            },
+        ),
+    )
+    (action,) = response["actions"]
+    flags = ["--tool-call-parser=hermes", "--max-model-len=1024"]
+    assert action["payload"]["backend_parameters"] == flags
+    assert state.evaluate.call_count == 2
+    assert (
+        state.evaluate.await_args.kwargs["model_specs"][0].backend_parameters == flags
+    )
+
+
+def test_pd_failure_keeps_role_demand_evidence_and_redacts_evaluator_errors(
+    assistant_api,
+):
+    _, state = assistant_api
+    demand = {
+        "role": "decode",
+        "replicas": 2,
+        "placeable": 1,
+        "vram": 20 * 1024**3,
+        "ram": 0,
+    }
+    state.evaluate.return_value = [
+        {
+            "compatible": False,
+            "error": True,
+            "error_message": "Pairing failed for private-env-value",
+            "role_resource_demands_by_cluster_id": {"1": [demand]},
+        }
+    ]
+    response, (result,) = _chat_tools(
+        assistant_api,
+        _tool(
+            "propose_deployment",
+            cluster_id=1,
+            repo_id="Qwen/Qwen3-0.6B",
+            config={
+                "disaggregation": {"mode": "vllm-nixl"},
+                "roles": {
+                    "prefill": {},
+                    "decode": {"replicas": 2, "env": {"HF_TOKEN": "private-env-value"}},
+                    "router": {},
+                },
+            },
+        ),
+    )
+    assert result["error"] == "Pairing failed for ••••••"
+    assert {
+        key: result["role_resource_demands_by_cluster_id"]["1"][0][key]
+        for key in demand
+    } == demand
+    assert "private-env-value" not in json.dumps(result)
+    assert not response["actions"]
+
+
+def test_validation_and_http_errors_return_actionable_fields_without_input(
+    assistant_api,
+):
+    _, state = assistant_api
+    _, (invalid, bad_replicas) = _chat_tools(
+        assistant_api,
+        _tool(
+            "propose_deployment",
+            cluster_id="private-input",
+            config={
+                "roles": {"router": {"replicas": "private-replicas"}},
+            },
+        ),
+        _tool(
+            "propose_deployment",
+            cluster_id=1,
+            repo_id="Qwen/Qwen3-0.6B",
+            replicas=2,
+            config={
+                "roles": {"prefill": {}, "decode": {}, "router": {}},
+            },
+        ),
+    )
+    assert invalid["error"] == "Invalid arguments or configuration."
+    assert {"cluster_id", "config.roles.router.replicas"} <= {
+        d["field"] for d in invalid["details"]
+    }
+    assert "private-" not in json.dumps(invalid)
+    assert "roles.prefill.replicas" in bad_replicas["error"]
+    _, (http_error,) = _chat_tools(
+        assistant_api,
+        _tool("propose_deployment", cluster_id=99, repo_id="Qwen/Qwen3-0.6B"),
+    )
+    assert (
+        http_error["error"]
+        == "GPUStack API returned HTTP 400: Select another cluster; api_key=••••••"
+    )
+
+
+def test_authoritative_cluster_reads_reject_other_org(assistant_api, monkeypatch):
+    monkeypatch.setattr(
+        Cluster,
+        "one_by_id",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                id=44,
+                owner_principal_id=200,
+                deleted_at=None,
+            )
+        ),
+    )
+    worker_reads = AsyncMock()
+    monkeypatch.setattr(inference_backend.Worker, "all_by_fields", worker_reads)
+    _, (backend, pd) = _chat_tools(
+        assistant_api,
+        _tool("get_inference_backends", cluster_id=44),
+        _tool("resolve_pd_modes", cluster_id=44, backend="vLLM"),
+    )
+    assert "HTTP 404" in backend["error"]
+    assert "HTTP 404" in pd["error"]
+    worker_reads.assert_not_awaited()
+
+
+def test_name_conflicts_can_be_repaired_without_touching_existing_models(assistant_api):
+    _, state = assistant_api
+    state.conflicting_models = {"taken", "free-enough"}
+    state.conflicting_routes = {"taken", "free-prefix"}
+    response, (conflict, success) = _chat_tools(
+        assistant_api,
+        _tool(
+            "propose_deployment", cluster_id=1, repo_id="Qwen/Qwen3-0.6B", name="taken"
+        ),
+        _tool(
+            "propose_deployment", cluster_id=1, repo_id="Qwen/Qwen3-0.6B", name="free"
+        ),
+    )
+    assert len(conflict["preflight_errors"]) == 2
+    assert all("already exists" in error for error in conflict["preflight_errors"])
+    assert success["requires_confirmation"]
+    (action,) = response["actions"]
+    assert action["payload"]["name"] == "free"
+
+
+def test_read_only_cluster_blocks_creation_even_if_compatible(assistant_api):
+    _, state = assistant_api
+    state.managed_clusters = {2}
+    response, (result,) = _chat_tools(
+        assistant_api,
+        _tool("propose_deployment", cluster_id=1, repo_id="Qwen/Qwen3-0.6B"),
+    )
+    assert result["compatible"]
+    assert "read-only" in result["preflight_errors"][0]
+    assert not response["actions"]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    ["FP8 may require a different kernel on this GPU.", "", "Action completed."],
+)
+def test_fp8_and_replica_warnings_keep_confirmation_and_explanation(
+    assistant_api, reply
+):
+    _, state = assistant_api
+    state.compute_capability = "8.0"
+    state.gpu_name = "A100"
+    state.evaluate.return_value = [
+        {"compatible": True, "resource_claim": {"ram": 0, "vram": 6 * 1024**3}}
+    ]
+    response, (result,) = _chat_tools(
+        assistant_api,
+        _tool(
+            "propose_deployment",
+            cluster_id=1,
+            repo_id="Qwen/Qwen3-0.6B-FP8",
+            replicas=2,
+        ),
+        explanation=reply,
+        chat={**_CHAT, "max_tool_rounds": 1},
+    )
+    assert len(response["actions"]) == 1
+    assert not result["preflight_errors"]
+    assert any("SM 8.9" in warning for warning in result["preflight_warnings"])
+    assert any(
+        "one standalone replica" in warning for warning in result["preflight_warnings"]
+    )
+    assert result["resource_claim_gib"]["vram"] == 6
+    assert response["message"] == (
+        reply
+        if reply.startswith("FP8")
+        else "Review the proposal and confirm it in the card to apply it."
+    )
+    if reply.startswith("FP8"):
+        assert reply in response["actions"][0]["description"]
+
+
+@pytest.mark.parametrize(
+    "cache_cluster,expected", [(2, "target cluster"), (1, "does not support")]
+)
+def test_shared_cache_incompatible_or_outside_cluster_blocks_proposal(
+    assistant_api, cache_cluster, expected
+):
+    _, state = assistant_api
+    state.cache_services = [
+        {
+            "id": 8,
+            "cluster_id": cache_cluster,
+            "provider_name": "unrecognized-cache",
+            "owner_principal_id": 10,
+        }
+    ]
+    response, (result,) = _chat_tools(
+        assistant_api,
+        _tool(
+            "propose_deployment",
+            cluster_id=1,
+            repo_id="Qwen/Qwen3-0.6B",
+            config={
+                "disaggregation": {"mode": "vllm-nixl"},
+                "roles": {
+                    "prefill": {
+                        "extended_kv_cache": {
+                            "enabled": True,
+                            "mode": "shared",
+                            "cache_service_id": 8,
+                        }
+                    },
+                    "decode": {},
+                    "router": {},
+                },
+            },
+        ),
+    )
+    assert result["compatible"]
+    assert expected in result["preflight_errors"][0]
+    assert not response["actions"]
+
+
+def test_streamed_proposal_does_not_emit_unverified_receipt(assistant_api):
+    client, state = assistant_api
+    state.replies = [
+        _events(
+            _delta(
+                tool_calls=[
+                    {
+                        "index": 0,
+                        "id": "deployment",
+                        "function": {
+                            "name": "propose_deployment",
+                            "arguments": '{"cluster_id":1,"repo_id":"Qwen/Qwen3-0.6B"}',
+                        },
+                    }
+                ]
+            ),
+            _delta("tool_calls"),
+            "[DONE]",
+        ),
+        _events(
+            _delta(content="Action "),
+            _delta(content="completed."),
+            _delta("stop"),
+            "[DONE]",
+        ),
+    ]
+    events = _stream_events(client)
+    assert [event["type"] for event in events] == ["tool", "done"]
+    result = events[-1]["data"]
+    assert result["actions"]
+    assert (
+        result["message"]
+        == "Review the proposal and confirm it in the card to apply it."
+    )
