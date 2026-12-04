@@ -231,6 +231,7 @@ async def proxy_request_by_model(
         route_targets: List[RouteTargetResolution] = (
             await model_route_service.resolve_route_targets(model_name)
         )
+        _check_assistant_deployment(request, route_targets)
         if not route_targets:
             # resolve_route_targets filters on TargetStateEnum.ACTIVE, so an
             # empty result means either no such route or every target sitting
@@ -373,6 +374,20 @@ async def proxy_request_by_model(
             error_message += f": {e}"
         raise ServiceUnavailableException(
             message=error_message,
+            is_openai_exception=True,
+        )
+
+
+def _check_assistant_deployment(
+    request: Request, targets: List[RouteTargetResolution]
+) -> None:
+    deployment_id = getattr(request.state, "assistant_deployment_id", None)
+    if deployment_id is not None and any(
+        target.model_id != deployment_id or target.overridden_model_name is not None
+        for target in targets
+    ):
+        raise ServiceUnavailableException(
+            message="The assistant deployment route has changed",
             is_openai_exception=True,
         )
 

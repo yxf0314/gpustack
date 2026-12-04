@@ -43,7 +43,10 @@ from gpustack.monitoring.time_range import (
     collect_monitoring_capabilities,
     monitoring_interval,
 )
-from gpustack.schemas.inference_backend import is_custom_backend
+from gpustack.schemas.inference_backend import (
+    canonical_builtin_backend_name,
+    is_custom_backend,
+)
 from gpustack.schemas.models import (
     CategoryEnum,
     ModelInstance,
@@ -2649,6 +2652,16 @@ async def update_model(
     with ManagementAudit(ctx, "model.update", request, id) as audit:
         model = await lock_model(session, ctx, id)
         audit.bind_owner(model)
+        expected = (
+            request.headers.get("x-gpustack-expected-updated-at") if request else None
+        )
+        if expected and (
+            not model.updated_at
+            or expected.replace("Z", "+00:00") != model.updated_at.isoformat()
+        ):
+            raise ConflictException(
+                message="Model changed after the proposal. Request a new proposal."
+            )
         return await save_model_update(session, ctx, model, model_in, audit=audit)
 
 
@@ -2723,10 +2736,13 @@ async def _apply_model_update(
     # against its replacement settings, while preserving fields explicitly
     # supplied in the request.
     fields_set = model_in.model_fields_set
+    if "backend" in fields_set and model_in.backend != model.backend:
+        model_in.backend = canonical_builtin_backend_name(model_in.backend)
     backend_switched = (
         "backend" in fields_set
         and model_in.backend is not None
-        and model_in.backend != model.backend
+        and canonical_builtin_backend_name(model_in.backend)
+        != canonical_builtin_backend_name(model.backend)
     )
     if "backend" not in fields_set:
         object.__setattr__(model_in, "backend", model.backend)
@@ -2752,6 +2768,7 @@ async def _apply_model_update(
     # fields being changed. object.__setattr__ keeps backfilled values out of
     # the persisted patch.
     for field in (
+        "replicas",
         "gpu_type_selector",
         "gpu_selector",
         "cluster_id",
@@ -2770,7 +2787,8 @@ async def _apply_model_update(
     await validate_model_in(session, model_in, stored=model)
     # Server-side assignment, after validation: validation must see the replica
     # count the caller submitted, not the schedule-driven one.
-    apply_scaling_schedule_baseline(model_in)
+    if "scaling_schedule" in fields_set:
+        apply_scaling_schedule_baseline(model_in)
     await validate_shared_kv_cache(
         session,
         model_in,

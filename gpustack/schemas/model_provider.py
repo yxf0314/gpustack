@@ -63,6 +63,16 @@ ANTHROPIC_API_VERSION = "2023-06-01"
 V1_MODELS_URI = "/v1/models"
 
 
+def get_openai_output_token_limit(model_name: str, limit: int) -> Dict[str, int]:
+    name = model_name.lower().rsplit("/", 1)[-1]
+    key = (
+        "max_completion_tokens"
+        if name.startswith(("gpt-5", "o1", "o3", "o4"))
+        else "max_tokens"
+    )
+    return {key: limit}
+
+
 # The provider types should be synced with higress ai-proxy supported providers
 class ModelProviderTypeEnum(str, Enum):
     AI360 = "ai360"
@@ -109,6 +119,17 @@ class ModelProviderTypeEnum(str, Enum):
     # VLLM       = "vllm"
 
 
+def requires_qwen_thinking(
+    provider_type: ModelProviderTypeEnum, status_code: int, response_text: str
+) -> bool:
+    """Recognize the DashScope rejection that requires enabling thinking."""
+    return (
+        provider_type == ModelProviderTypeEnum.QWEN
+        and status_code == 400
+        and "enable_thinking" in response_text
+    )
+
+
 class BaseProviderConfig(BaseModel):
     model_config: ConfigDict = {
         "extra": "allow",
@@ -148,6 +169,9 @@ class BaseProviderConfig(BaseModel):
         if base_url:
             base_url = base_url.rstrip("/")
         return base_url, self._chat_uri
+
+    def get_chat_headers(self, api_token: Optional[str]) -> Dict[str, str]:
+        return {"Authorization": f"Bearer {api_token}"} if api_token else {}
 
     def ai_proxy_derived_fields(self) -> Dict[str, Any]:
         """ai-proxy fields this config implies but does not store.
@@ -319,6 +343,12 @@ class ClaudeConfig(BaseProviderConfig):
         base_url, chat_uri = super().get_chat_url()
         return base_url, self._prefix_custom_base_path(chat_uri)
 
+    def get_chat_headers(self, api_token: Optional[str]) -> Dict[str, str]:
+        headers = {"anthropic-version": self.claudeVersion or ANTHROPIC_API_VERSION}
+        if api_token:
+            headers["X-API-Key"] = api_token
+        return headers
+
     def _prefix_custom_base_path(self, uri: Optional[str]) -> Optional[str]:
         base_path = self._custom_base_path()
         if not base_path or uri is None:
@@ -425,6 +455,7 @@ class FireworksConfig(BaseProviderConfig):
     type: Literal[ModelProviderTypeEnum.FIREWORKS]
     _public_endpoint: str = "api.fireworks.ai"
     _model_uri = V1_MODELS_URI
+    _chat_uri = "/inference/v1/chat/completions"
 
 
 class GaladrielConfig(BaseProviderConfig):
@@ -732,6 +763,7 @@ class YiConfig(BaseProviderConfig):
 class ZhipuaiConfig(BaseProviderConfig):
     type: Literal[ModelProviderTypeEnum.ZHIPUAI]
     _public_endpoint: str = "open.bigmodel.cn"
+    _chat_uri = "/api/paas/v4/chat/completions"
 
 
 # Discriminated on ``type`` so validation picks the single matching member

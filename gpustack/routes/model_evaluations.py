@@ -1,9 +1,10 @@
 from fastapi import APIRouter, Request
 
-from gpustack.api.tenant import assert_cluster_visible
+from gpustack.api.tenant import assert_cluster_visible, assert_resource_visible
 from gpustack.config.config import Config
 from gpustack.scheduler.evaluator import evaluate_models
 from gpustack.schemas.clusters import Cluster
+from gpustack.schemas.models import Model
 from gpustack.schemas.model_evaluations import (
     ModelEvaluationRequest,
     ModelEvaluationResponse,
@@ -11,6 +12,7 @@ from gpustack.schemas.model_evaluations import (
 
 from gpustack.api.exceptions import (
     InternalServerErrorException,
+    BadRequestException,
 )
 from gpustack.server.deps import SessionDep, TenantContextDep
 
@@ -44,6 +46,15 @@ async def create_model_evaluation(
     owner_principal_id = ctx.current_principal_id
     if owner_principal_id is None and cluster is not None:
         owner_principal_id = cluster.owner_principal_id
+    replacement_id = model_evaluation_in.replacement_model_id
+    if replacement_id is not None:
+        replacement = await Model.one_by_id(session, replacement_id)
+        assert_resource_visible(ctx, replacement, not_found_message="Model not found")
+        if cluster is None or replacement.cluster_id != cluster.id:
+            raise BadRequestException(
+                message="Replacement evaluation requires the model's current cluster."
+            )
+        owner_principal_id = replacement.owner_principal_id
     for spec in model_specs:
         spec.owner_principal_id = owner_principal_id
         # The spec schema deliberately carries no cluster, but vGPU
@@ -57,6 +68,11 @@ async def create_model_evaluation(
             config=config,
             session=session,
             model_specs=model_specs,
+            **(
+                {"replacement_model_id": replacement_id}
+                if replacement_id is not None
+                else {}
+            ),
         )
     except Exception as e:
         raise InternalServerErrorException(

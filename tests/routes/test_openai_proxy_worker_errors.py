@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
+from starlette.datastructures import State
 from fastapi import FastAPI
 
 from gpustack.api.exceptions import (
@@ -55,6 +56,7 @@ class _FakeWorkerResponse:
 
 def _request():
     request = MagicMock()
+    request.state = State()
     request.url.path = "/v1/chat/completions"
     request.method = "POST"
     request.headers = {"content-type": "application/json"}

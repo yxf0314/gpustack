@@ -140,6 +140,7 @@ async def evaluate_models(
     session: AsyncSession,
     model_specs: List[ModelSpec],
     cluster_id: Optional[int] = None,
+    replacement_model_id: Optional[int] = None,
 ) -> List[ModelEvaluationResult]:
     """
     Evaluate the compatibility of a list of model specs with the available workers.
@@ -165,6 +166,12 @@ async def evaluate_models(
     )
 
     model_instances = await ModelInstance.all_by_fields(session, fields=fields)
+    if replacement_model_id is not None:
+        model_instances = [
+            instance
+            for instance in model_instances
+            if instance.model_id != replacement_model_id
+        ]
 
     if len(model_specs) == 1:
         # Sort worker for single-model evaluation only. No need for batch evaluation.
@@ -337,9 +344,7 @@ async def evaluate_model_with_cache(
             )
             evaluate_cache[cache_key] = result
     except Exception as e:
-        logger.exception(
-            f"Error evaluating model {model.name or model.readable_source}: {e}"
-        )
+        logger.error("Model evaluation failed (%s)", type(e).__name__)
         result = ModelEvaluationResult(
             compatible=False, error=True, error_message=str(e)
         )
