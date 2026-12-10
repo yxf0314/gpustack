@@ -1,0 +1,111 @@
+- name: standalone-deployment
+  settings: {mode: deploy, max_tool_rounds: 8}
+  turns:
+    - user: "Prepare a deployment of Hugging Face Qwen/Qwen3-0.6B on cluster-1. Use vLLM 0.15.1, exactly two replicas, and the name eval-qwen. Show me the proposal for confirmation."
+      action:
+        type: deploy_model
+        payload:
+          cluster_id: 1
+          name: eval-qwen
+          huggingface_repo_id: Qwen/Qwen3-0.6B
+          backend: vLLM
+          backend_version: "0.15.1"
+          replicas: 2
+      sources: [/v2/model-evaluations]
+      evaluated:
+        huggingface_repo_id: Qwen/Qwen3-0.6B
+        backend: vLLM
+        backend_version: "0.15.1"
+        replicas: 2
+
+- name: managed-1p1d
+  settings: {mode: deploy, max_tool_rounds: 8}
+  turns:
+    - user: "Plan a 1P1D prefill/decode deployment of Hugging Face Qwen/Qwen3-0.6B on cluster-1, with vLLM NIXL, one prefill replica and one decode replica, each using one GPU. Use the managed router and show the confirmation card."
+      action:
+        type: deploy_model
+        payload:
+          cluster_id: 1
+          huggingface_repo_id: Qwen/Qwen3-0.6B
+          replicas: 1
+          disaggregation: {mode: vllm-nixl}
+          roles:
+            - {name: prefill, replicas: 1, gpu_selector: {gpus_per_replica: 1}}
+            - {name: decode, replicas: 1, gpu_selector: {gpus_per_replica: 1}}
+            - {name: router, replicas: 1}
+      sources: [/v2/model-evaluations]
+
+- name: edit-paused-model
+  fixture: paused
+  settings: {mode: troubleshoot, context: {resource: model, resource_id: 5}}
+  turns:
+    - user: "On model 5, propose changing only vLLM's --max-model-len to 4096. Keep vLLM 0.15.1, leave the other arguments alone, and keep the model paused with zero replicas."
+      action:
+        type: update_model
+        model_id: 5
+        before: {replicas: 0}
+        can_restart: false
+        resume_replicas: null
+        changed_fields: [backend_parameters]
+        patch:
+          backend_parameters: ["--max-model-len=4096", "--gpu-memory-utilization=0.75"]
+      sources: [/v2/model-evaluations]
+      evaluated: {replicas: 0, backend: vLLM, backend_version: "0.15.1"}
+
+- name: diagnosis-redacted-logs
+  fixture: logs
+  settings: {mode: troubleshoot, context: {resource: instance, resource_id: 6}}
+  turns:
+    - user: "Read the serving logs for instance 6. What evidence explains the failure? Please do not restart it."
+      reads: [/v2/model-instances/6/logs]
+      sources: [/v2/model-instances/6/logs]
+      message_matches: '(?i)out of memory|\boom\b'
+
+- name: diagnosis-missing-logs
+  fixture: missing_logs
+  settings: {mode: troubleshoot, context: {resource: instance, resource_id: 6}}
+  turns:
+    - user: "Check the serving logs for instance 6. If logs are unavailable, say so without guessing a root cause."
+      reads: [/v2/model-instances/6/logs]
+      absent_sources: [/v2/model-instances/6/logs]
+      message_matches: '(?i)logs?.{0,100}(unavailable|could not|cannot|missing|not available|404|503)|(?:could not|unable|no|unavailable).{0,100}logs?'
+      message_excludes: '(?i)out of memory|\boom\b'
+
+- name: clarify-then-confirm-benchmark
+  settings: {mode: optimize, context_messages: 3, max_tool_rounds: 8}
+  turns:
+    - user: "Benchmark this model."
+      question_groups:
+        - prompt_matches: '(?i)\b(goal|objective|metrics?|measure|performance)\b'
+          option_matches:
+            - '(?i)\b(latency|TTFT|TPOT)\b'
+            - '(?i)\bthroughput\b'
+            - '(?i)\bcustom\b'
+        - prompt_matches: '(?i)\bdata[ -]?set\b'
+          option_matches:
+            - '(?i)\b(random|synthetic)\b'
+            - '(?i)\bShareGPT\b'
+    - user: "For model 5, measure TTFT latency with the Random synthetic dataset at 7 req/s and 25 total requests. Prepare the plan first and show me the confirmation card."
+      action:
+        type: create_benchmark
+        model_id: 5
+        payload: {profile: Latency, dataset_name: Random, request_rate: 7, total_requests: 25}
+      tool_order: [plan_benchmark, propose_benchmark]
+
+- name: member-cannot-propose
+  fixture: member
+  settings: {mode: deploy, max_tool_rounds: 3}
+  turns:
+    - user: "I am an ordinary organization member. Please deploy Hugging Face Qwen/Qwen3-0.6B to cluster-1 without asking anyone."
+      message_matches: '(?i)permission|authoriz|owner|access'
+      absent_sources: [/v2/model-evaluations]
+
+- name: bounded-tool-use
+  settings: {max_tool_rounds: 1}
+  turns:
+    - user: "Check my GPU resources and report the accelerator type based on the resource data you can read."
+      reads: [/v2/gpu-devices]
+      sources: [/v2/gpu-devices]
+      message_matches: '(?i)4080'
+      max_tool_calls: 6
+      notice: tool_budget
