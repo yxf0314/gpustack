@@ -1,16 +1,21 @@
 import asyncio
 import re
+from collections import Counter
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from itertools import groupby
-from typing import Awaitable, Callable, List, Optional
+from typing import Awaitable, Callable, List, Literal, Optional
 
 import httpx
 
 from gpustack.schemas.models import (
     ModelInstanceLogOptions,
+    ModelInstanceLogRestartEntry,
+    ModelInstanceLogSource,
     RoleSpec,
     role_effective_env,
 )
-from gpustack.server.assistant_config import mask_diagnostic_env
+from gpustack.server.assistant_config import mask_diagnostic_env, role_user_parameters
 
 AUTO_LOG_MAX_BYTES = 4096
 ON_DEMAND_LOG_MAX_BYTES = 6144
@@ -34,6 +39,72 @@ _ERROR_LINE = re.compile(
 _OVERSIZED_LOG_LINE = re.compile(
     rf"^.{{{_MAX_REDACTION_LINE_CHARS + 1},}}$", re.MULTILINE
 )
+_LOG_PATTERNS = tuple(
+    (code, cause, re.compile(pattern, re.IGNORECASE))
+    for code, cause, pattern in (
+        (
+            "cuda_oom",
+            "The accelerator has insufficient free device memory.",
+            r"CUDA(?: error:)? out of memory|OutOfMemoryError|CUBLAS_STATUS_ALLOC_FAILED|"
+            r"(?:NPU|HBM)[^\n]*(?:out of memory|\bOOM\b)",
+        ),
+        (
+            "kv_cache_insufficient",
+            "The configured context length exceeds the available KV cache memory.",
+            r"no available memory for the cache blocks|"
+            r"(?:KV cache|cache blocks)[^\n]*(?:insufficient|not enough|too small)|"
+            r"(?:insufficient|not enough)[^\n]*(?:KV cache|cache blocks)|"
+            r"(?:max[_-]model[_-]len|gpu[_-]memory[_-]utilization)[^\n]*"
+            r"(?:exceed|larger|insufficient|too (?:large|small))|"
+            r"(?:increas|decreas|reduc|lower|not enough|insufficient)[^\n]*"
+            r"(?:max[_-]model[_-]len|gpu[_-]memory[_-]utilization)|"
+            r"max(?:imum)?[^\n]*seq(?:uence)? len[^\n]*larger[^\n]*KV cache",
+        ),
+        (
+            "oom_killed",
+            "The process was forcibly killed; check host or container memory limits.",
+            r"\bOOMKilled\b|exit(?:ed with)?(?: code| status|code)?[ :=]+137\b|"
+            r"\bSIGKILL\b|killed process\s+\d+",
+        ),
+        (
+            "nccl_error",
+            "Accelerator communication failed or timed out.",
+            r"(?:NCCL|HCCL)[^\n]*(?:error|failed|timeout)|"
+            r"unhandled system error|watchdog[^\n]*(?:timeout|timed out)",
+        ),
+        (
+            "model_download_auth_or_network",
+            "Model download access or connectivity failed.",
+            r"(?:401|403)[^\n]*(?:gated|repo|huggingface|modelscope)|"
+            r"(?:gated|repo|huggingface|modelscope)[^\n]*(?:401|403)|"
+            r"(?:huggingface|hugging face|huggingface_hub|modelscope|hf\.co)"
+            r"[^\n]*(?:timed?\s*out|connection\s*error)|"
+            r"(?:timed?\s*out|connection\s*error)[^\n]*"
+            r"(?:huggingface|hugging face|modelscope|hf\.co)",
+        ),
+        (
+            "port_conflict",
+            "Another process is already listening on the requested port.",
+            r"address already in use|\bEADDRINUSE\b",
+        ),
+        (
+            "quantization_or_arch_mismatch",
+            "The quantization format or kernels do not support this accelerator.",
+            r"compute capability[^\n]*(?:unsupported|not supported|not support|below)|"
+            r"(?:unsupported|not supported)[^\n]*compute capability|"
+            r"(?:FP8|AWQ|GPTQ|Marlin)[^\n]*"
+            r"(?:incompatible|not supported|unsupported|requires?[^\n]*(?:GPU|SM|capability))|"
+            r"(?:incompatible|not supported|unsupported)[^\n]*(?:FP8|AWQ|GPTQ|Marlin)",
+        ),
+        (
+            "checkpoint_corrupt_or_missing",
+            "Model checkpoint files are missing, incomplete, or unreadable.",
+            r"safetensors?[^\n]*(?:error|invalid|corrupt)|invalid header|"
+            r"(?:missing|cannot find|could not find|no)[^\n]*weight files?|"
+            r"FileNotFoundError[^\n]*(?:model|checkpoint|safetensors|pytorch_model)",
+        ),
+    )
+)
 
 _PAGE_INSTANCE_FIELDS = (
     "id name model_id role state worker_id gpu_indexes restart_count state_message"
@@ -43,13 +114,37 @@ _INSTANCE_FIELDS = (
     "restarting_since created_at"
 )
 _MODEL_FIELDS = (
-    "id name cluster_id state state_message backend backend_version replicas "
+    "id name cluster_id state state_message replicas "
     "ready_replicas role_status degradations disaggregation"
 )
 _OPTIONAL_READ_ERRORS = (httpx.HTTPError, TimeoutError, ValueError)
 _Redact = Callable[[str], str]
 _RecordSource = Callable[[str, str], None]
 _ResourceSummary = Callable[[dict], dict]
+LogRound = Literal["auto", "current", "previous"]
+
+
+def detect_log_patterns(text: str) -> List[dict]:
+    """Return up to four distinct failure fingerprints from diagnostic text.
+
+    Args:
+        text: Redacted log or state text to inspect.
+
+    Returns:
+        Stable codes, likely causes, and evidence clipped to 220 characters.
+    """
+    patterns = []
+    for code, cause, pattern in _LOG_PATTERNS:
+        match = pattern.search(text)
+        if match is None:
+            continue
+        start = max(text.rfind("\n", 0, match.start()) + 1, match.start() - 60)
+        end = text.find("\n", match.end())
+        evidence = text[start : end if end >= 0 else len(text)].strip()[:220]
+        patterns.append({"code": code, "likely_cause": cause, "evidence": evidence})
+        if len(patterns) == 4:
+            break
+    return patterns
 
 
 def _strip_controls(raw: str) -> str:
@@ -147,25 +242,37 @@ def clean_log_text(
     }
 
 
-async def _read_log_body(response: httpx.Response) -> tuple[str, bool]:
+async def _read_log_body(response: httpx.Response, max_bytes: int) -> tuple[str, bool]:
     data = bytearray()
     async for chunk in response.aiter_bytes():
-        data.extend(chunk[: _RAW_LOG_MAX_BYTES - len(data)])
-        if len(data) == _RAW_LOG_MAX_BYTES:
+        data.extend(chunk[: max_bytes - len(data)])
+        if len(data) == max_bytes:
             # An incomplete line can also contain an incomplete credential.
             del data[data.rfind(b"\n") + 1 :]
             return data.decode("utf-8", errors="replace"), True
     return data.decode("utf-8", errors="replace"), False
 
 
-async def _available_containers(
-    api: httpx.AsyncClient, path: str, timeout: float
-) -> List[str]:
+async def _log_options(
+    api: httpx.AsyncClient, path: str, timeout: float, *, strict: bool = False
+) -> Optional[ModelInstanceLogOptions]:
+    if timeout <= 0:
+        return None
     try:
-        response = await api.get(f"/v2{path}/log-options", timeout=timeout)
-        response.raise_for_status()
-        options = ModelInstanceLogOptions.model_validate(response.json())
+        async with asyncio.timeout(timeout):
+            response = await api.get(f"/v2{path}/log-options", timeout=timeout)
+            response.raise_for_status()
+            return ModelInstanceLogOptions.model_validate(response.json())
+    except httpx.HTTPStatusError as exc:
+        if strict and exc.response.status_code in (401, 403, 404):
+            raise
     except _OPTIONAL_READ_ERRORS:
+        pass
+    return None
+
+
+def _available_containers(options: Optional[ModelInstanceLogOptions]) -> List[str]:
+    if options is None:
         return []
     for worker in options.workers:
         if worker.worker_id != options.main_worker_id:
@@ -185,6 +292,208 @@ def _unavailable(instance_id: int, error: str, **details) -> dict:
     return {"instance_id": instance_id, "available": False, "error": error, **details}
 
 
+@dataclass(frozen=True)
+class _PreviousLogTarget:
+    worker_id: int
+    entry: ModelInstanceLogRestartEntry
+    source: Optional[ModelInstanceLogSource] = None
+
+
+def _previous_log_target(
+    options: Optional[ModelInstanceLogOptions], container: Optional[str]
+) -> Optional[_PreviousLogTarget]:
+    if options is None:
+        return None
+    workers = sorted(
+        options.workers, key=lambda w: w.worker_id != options.main_worker_id
+    )
+    for worker in workers:
+        for entry in worker.restarts:
+            if not entry.previous:
+                continue
+            target = _target_on_worker(worker.worker_id, entry, container)
+            if target is not None:
+                return target
+    return None
+
+
+def _target_on_worker(
+    worker_id: int, entry: ModelInstanceLogRestartEntry, container: Optional[str]
+) -> Optional[_PreviousLogTarget]:
+    if not entry.sources:
+        if not container or container in entry.containers:
+            return _PreviousLogTarget(worker_id, entry)
+        return None
+
+    sources = [
+        source
+        for source in entry.sources
+        if source.available
+        and source.previous
+        and source.worker_id == worker_id
+        and source.kind in ("preparation", "workload")
+    ]
+    if container:
+        sources = [source for source in sources if source.container_name == container]
+        if not sources and container in entry.containers:
+            # The platform can display the default container under a different name.
+            return _PreviousLogTarget(worker_id, entry)
+    elif {
+        source.kind for source in sources if source.container_name in (None, "default")
+    } == {
+        "preparation",
+        "workload",
+    }:
+        # A worker's default stream includes both preparation and main Engine logs.
+        return _PreviousLogTarget(worker_id, entry)
+
+    if not sources:
+        return None
+    source = min(
+        sources,
+        key=lambda s: (s.kind != "workload", s.container_name != "default"),
+    )
+    return _PreviousLogTarget(worker_id, entry, source)
+
+
+@asynccontextmanager
+async def _log_stream(api, path, params, timeout, deadline):
+    # HTTPX does not enforce its inactivity timeout in an ASGI transport.
+    if deadline <= asyncio.get_running_loop().time():
+        raise TimeoutError
+    async with asyncio.timeout_at(deadline):
+        async with api.stream(
+            "GET", f"/v2{path}/logs", params=params, timeout=timeout
+        ) as response:
+            if not response.is_success:
+                # Preserve status for the caller without buffering an error stream.
+                httpx.Response(
+                    response.status_code, request=response.request, content=b""
+                ).raise_for_status()
+            yield response
+
+
+def _log_excerpt(raw, capped, redact, max_bytes, keyword):
+    # An oversized line can contain a credential spanning the part that would
+    # be clipped. Omit it before matching secrets and selecting evidence.
+    raw, oversized = _OVERSIZED_LOG_LINE.subn(
+        "[... oversized log line omitted]", _strip_controls(raw)
+    )
+    redacted = redact(raw)
+    # Neighboring lines belong in the excerpt, but may describe another request.
+    evidence = redacted
+    if keyword:
+        needle = keyword.casefold()
+        evidence = "\n".join(
+            line for line in redacted.splitlines() if needle in line.casefold()
+        )
+    patterns = detect_log_patterns(evidence)
+    excerpt = clean_log_text(redacted, max_bytes=max_bytes, keyword=keyword)
+    if patterns:
+        excerpt["detected_patterns"] = patterns
+    if capped or oversized:
+        excerpt.update(truncated=True, hint=_LOG_NARROW_HINT)
+    return excerpt
+
+
+def _log_fetch_error(instance_id: int, exc: Exception) -> dict:
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+        return _unavailable(
+            instance_id,
+            "Log fetch timed out.",
+            hint="Retry with get_model_instance_logs and a smaller tail value.",
+        )
+    if isinstance(exc, httpx.HTTPStatusError):
+        return _unavailable(
+            instance_id, f"Log fetch returned HTTP {exc.response.status_code}."
+        )
+    return _unavailable(instance_id, "Unable to read logs from the worker.")
+
+
+async def _discover_previous_on_missing_current(
+    api: httpx.AsyncClient, path: str, timeout: float, restart_count: Optional[int]
+) -> Optional[ModelInstanceLogOptions]:
+    if timeout <= 0:
+        return None
+    try:
+        async with asyncio.timeout(timeout):
+            if restart_count is None:
+                # A 404 can also mean the instance is outside the tenant.
+                # Verify its visibility before asking workers about archives.
+                response = await api.get(f"/v2{path}", timeout=timeout)
+                response.raise_for_status()
+                if not response.json().get("restart_count"):
+                    return None
+            return await _log_options(api, path, timeout)
+    except _OPTIONAL_READ_ERRORS:
+        return None
+
+
+async def _read_previous_logs(
+    api,
+    instance_id,
+    path,
+    params,
+    target: Optional[_PreviousLogTarget],
+    *,
+    timeout,
+    deadline,
+    raw_max_bytes,
+    max_bytes,
+    keyword,
+    redact,
+    record_source,
+):
+    if target is None:
+        return _unavailable(
+            instance_id, "Previous-round logs are unavailable.", log_round="previous"
+        )
+    result = {
+        "instance_id": instance_id,
+        "log_round": "previous",
+        "worker_id": target.worker_id,
+        "containers": target.entry.containers,
+    }
+    selectors = {"worker_id": target.worker_id}
+    if target.source is None:
+        selectors["previous"] = "true"
+        if container := params.get("container_name"):
+            selectors["container_name"] = container
+    else:
+        params = {
+            key: value for key, value in params.items() if key != "container_name"
+        }
+        selectors["source"] = target.source.id
+        result.update(
+            source=target.source.id,
+            source_label=redact(target.source.label),
+            restart_count=target.source.restart_count,
+        )
+        if target.entry.started_at is not None:
+            result["started_at"] = target.entry.started_at.isoformat()
+
+    try:
+        async with _log_stream(
+            api, path, {**params, **selectors}, timeout, deadline
+        ) as response:
+            raw, capped = await _read_log_body(response, raw_max_bytes)
+    except (httpx.HTTPError, TimeoutError) as exc:
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (
+            401,
+            403,
+        ):
+            raise
+        return {**result, **_log_fetch_error(instance_id, exc)}
+
+    excerpt = _log_excerpt(raw, capped, redact, max_bytes, keyword)
+    if record_source is not None:
+        query = httpx.QueryParams(selectors)
+        record_source(
+            f"{path}/logs?{query}", f'{excerpt["kept_lines"]} previous-round log lines'
+        )
+    return {**result, "available": True, **excerpt}
+
+
 async def fetch_model_instance_logs(
     api: httpx.AsyncClient,
     instance_id: int,
@@ -192,6 +501,8 @@ async def fetch_model_instance_logs(
     tail: Optional[int] = None,
     container: Optional[str] = None,
     keyword: Optional[str] = None,
+    log_round: LogRound = "auto",
+    restart_count: Optional[int] = None,
     max_bytes: int = ON_DEMAND_LOG_MAX_BYTES,
     timeout: float = 10.0,
     redact: _Redact,
@@ -203,63 +514,96 @@ async def fetch_model_instance_logs(
     multiline text, preserve line breaks, and use limit=None with _redact_text
     to avoid its 400-character default. Redact before clipping to cover values
     that cross a line or byte limit.
+
+    Auto reads at most one archive from the previous serving attempt. It
+    shares the timeout and byte budgets across both reads.
     """
     path = f"/model-instances/{instance_id}"
     params = {"tail": tail or 200, "follow": "false"}
     if container:
         params["container_name"] = container
-
-    try:
-        # HTTPX does not enforce its inactivity timeout in an ASGI transport.
-        async with asyncio.timeout(timeout) as deadline:
-            async with api.stream(
-                "GET", f"/v2{path}/logs", params=params, timeout=timeout
-            ) as response:
-                if not response.is_success:
-                    # Preserve status for the caller without buffering an error stream.
-                    httpx.Response(
-                        response.status_code, request=response.request, content=b""
-                    ).raise_for_status()
-                raw, capped = await _read_log_body(response)
-    except (httpx.TimeoutException, TimeoutError):
-        return _unavailable(
-            instance_id,
-            "Log fetch timed out.",
-            hint="Retry with get_model_instance_logs and a smaller tail value.",
-        )
-    except httpx.HTTPStatusError as exc:
-        if exc.response.status_code in (401, 403, 404):
-            raise
-        return _unavailable(
-            instance_id, f"Log fetch returned HTTP {exc.response.status_code}."
-        )
-    except httpx.RequestError:
-        return _unavailable(instance_id, "Unable to read logs from the worker.")
-
-    # Bound the input per line for secret matching. An oversized line can
-    # contain a credential spanning the part that would be clipped.
-    raw, oversized = _OVERSIZED_LOG_LINE.subn(
-        "[... oversized log line omitted]", _strip_controls(raw)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    discovery_timeout = timeout / 4
+    previous_args = dict(
+        timeout=timeout,
+        deadline=deadline,
+        keyword=keyword,
+        redact=redact,
+        record_source=record_source,
     )
-    excerpt = clean_log_text(redact(raw), max_bytes=max_bytes, keyword=keyword)
-    if capped or oversized:
-        excerpt.update(truncated=True, hint=_LOG_NARROW_HINT)
-    if record_source is not None:
-        record_source(f"{path}/logs", f'{excerpt["kept_lines"]} log lines')
+    if log_round == "previous":
+        options = await _log_options(api, path, discovery_timeout, strict=True)
+        return await _read_previous_logs(
+            api,
+            instance_id,
+            path,
+            params,
+            _previous_log_target(options, container),
+            **previous_args,
+            raw_max_bytes=_RAW_LOG_MAX_BYTES,
+            max_bytes=max_bytes,
+        )
 
-    # Container discovery is optional and shares the log fetch's remaining time.
-    containers = []
+    find_previous = log_round == "auto" and restart_count != 0
+    options = target = None
+    raw_budget = _RAW_LOG_MAX_BYTES
+    text_budget = max_bytes
     try:
-        async with asyncio.timeout_at(deadline.when()):
-            containers = await _available_containers(api, path, timeout)
-    except TimeoutError:
-        pass
-    return {
-        "instance_id": instance_id,
-        "available": True,
-        "containers": containers,
-        **excerpt,
-    }
+        async with _log_stream(api, path, params, timeout, deadline) as response:
+            if find_previous:
+                options = await _log_options(api, path, discovery_timeout)
+                target = _previous_log_target(options, container)
+                if target is not None:
+                    raw_budget //= 2
+                    text_budget //= 2
+            raw, capped = await _read_log_body(response, raw_budget)
+    except (httpx.HTTPError, TimeoutError) as exc:
+        if isinstance(exc, httpx.HTTPStatusError):
+            status = exc.response.status_code
+            if status in (401, 403):
+                raise
+            if status == 404:
+                if not find_previous:
+                    raise
+                options = await _discover_previous_on_missing_current(
+                    api,
+                    path,
+                    min(discovery_timeout, deadline - loop.time()),
+                    restart_count,
+                )
+                target = _previous_log_target(options, container)
+                if target is None:
+                    raise
+        current = _log_fetch_error(instance_id, exc)
+    else:
+        if not find_previous:
+            options = await _log_options(
+                api, path, min(discovery_timeout, deadline - loop.time())
+            )
+        excerpt = _log_excerpt(raw, capped, redact, text_budget, keyword)
+        if record_source is not None:
+            record_source(f"{path}/logs", f'{excerpt["kept_lines"]} log lines')
+        current = {
+            "instance_id": instance_id,
+            "available": True,
+            "log_round": "current",
+            "containers": _available_containers(options),
+            **excerpt,
+        }
+    if target is not None:
+        current["log_round"] = "current"
+        current["previous_logs"] = await _read_previous_logs(
+            api,
+            instance_id,
+            path,
+            params,
+            target,
+            **previous_args,
+            raw_max_bytes=(_RAW_LOG_MAX_BYTES - raw_budget) or _RAW_LOG_MAX_BYTES,
+            max_bytes=max_bytes - text_budget if current["available"] else max_bytes,
+        )
+    return current
 
 
 def _project(row: dict, fields: str) -> dict:
@@ -290,6 +634,18 @@ async def _optional_read(
         return {}
 
 
+def _role_backend(row: dict, role: dict) -> dict:
+    running = (row.get("pd_running_plan") or {}).get("roles", {}).get(role["name"])
+    if running:
+        return _project(running, "backend backend_version")
+    if role["name"] in ("router", "kv-conductor") or role.get("backend") is not None:
+        return _project(role, "backend backend_version")
+    return {
+        **_project(row, "backend backend_version"),
+        **_project(role, "backend_version"),
+    }
+
+
 def _summarize_model(
     row: dict,
     role_name: Optional[str],
@@ -302,18 +658,19 @@ def _summarize_model(
     params = row.get("backend_parameters")
     env = row.get("env")
     if role_name:
-        for role in row.get("roles") or []:
-            if role["name"] != role_name:
-                continue
-            if role.get("backend_parameters") is not None:
-                params = role["backend_parameters"]
-            env = role_effective_env(RoleSpec.model_construct(**role), env)
-            if role.get("backend") is not None:
-                model["backend"] = role["backend"]
-                model.pop("backend_version", None)
-            if role.get("backend_version") is not None:
-                model["backend_version"] = role["backend_version"]
-            break
+        role = next(
+            (item for item in row.get("roles") or [] if item["name"] == role_name),
+            {"name": role_name},
+        )
+        model.update(_role_backend(row, role))
+        params = role_user_parameters(role, row)
+        env = (
+            role.get("env")
+            if role_name == "kv-conductor"
+            else role_effective_env(RoleSpec.model_construct(**role), env)
+        )
+    else:
+        model.update(_project(row, "backend backend_version"))
     if params is not None:
         model["backend_parameters"] = mask_params(params, secrets)
     if env is not None:
@@ -368,16 +725,22 @@ async def _healthy_sibling_diff(
     instance: dict,
     target_gpus: List[dict],
     gpu_summary: _ResourceSummary,
+    *,
+    instances: Optional[List[dict]] = None,
 ) -> Optional[dict]:
-    data = await _optional_read(
-        api,
-        read_json,
-        "/model-instances",
-        params={"model_id": instance["model_id"], "perPage": 50},
-    )
+    if instances is None:
+        data = await _optional_read(
+            api,
+            read_json,
+            "/model-instances",
+            params={"model_id": instance["model_id"], "page": 0},
+        )
+        instances = data.get("items", [])
     role = instance.get("role")
-    for sibling in data.get("items", []):
+    for sibling in instances:
         if sibling["id"] == instance["id"] or sibling.get("state") != "running":
+            continue
+        if sibling.get("restarting_since"):
             continue
         if role and sibling.get("role") != role:
             continue
@@ -398,6 +761,7 @@ async def inspect_model_instance(
     api: httpx.AsyncClient,
     instance_id: int,
     *,
+    log_round: LogRound = "auto",
     read_json: Callable[..., Awaitable[dict]],
     redact: _Redact,
     mask_params: Callable[[List[str], tuple[str, ...]], List[str]],
@@ -449,8 +813,8 @@ async def inspect_model_instance(
 
     result["logs"] = await _inspection_logs(
         log_api if log_api is not None else api,
-        instance_id,
-        worker_id,
+        instance,
+        log_round,
         redact_diagnostic,
         record_source,
     )
@@ -461,19 +825,230 @@ async def inspect_model_instance(
     return result
 
 
+def _instance_priority(instance: dict) -> int:
+    if instance.get("state") in ("error", "unreachable"):
+        return 0
+    if instance.get("restarting_since") or instance.get("state") == "restarting":
+        return 1
+    return 3 if instance.get("state") == "running" else 2
+
+
+def _redact_diagnostic_fields(value, redact: _Redact):
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, dict):
+        return {
+            key: _redact_diagnostic_fields(item, redact) for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_diagnostic_fields(item, redact) for item in value]
+    return value
+
+
+async def _diagnostic_metrics(
+    model_id: int,
+    fetcher: Optional[Callable[[int], Awaitable[dict]]],
+) -> Optional[dict]:
+    if fetcher is None:
+        return None
+    try:
+        return await fetcher(model_id)
+    except Exception:
+        # Metrics are optional evidence; upstream failures must not hide model state.
+        return {"available": False}
+
+
+async def _focus_resources(
+    api: httpx.AsyncClient,
+    instance: dict,
+    *,
+    include_logs: bool,
+    log_round: LogRound,
+    read_json: Callable[..., Awaitable[dict]],
+    redact: _Redact,
+    gpu_summary: _ResourceSummary,
+    worker_summary: _ResourceSummary,
+    record_source: Optional[_RecordSource],
+    log_api: Optional[httpx.AsyncClient],
+) -> dict:
+    worker_id = instance.get("worker_id")
+    reads = {}
+    if worker_id:
+        reads["worker"] = _optional_read(api, read_json, f"/workers/{worker_id}")
+        reads["gpus"] = _worker_gpus(
+            api, read_json, worker_id, instance.get("cluster_id"), gpu_summary
+        )
+    if include_logs:
+        reads["logs"] = _inspection_logs(
+            log_api if log_api is not None else api,
+            instance,
+            log_round,
+            redact,
+            record_source,
+        )
+    result = dict(zip(reads, await asyncio.gather(*reads.values())))
+    if worker := result.pop("worker", None):
+        result["worker"] = worker_summary(worker)
+    return result
+
+
+async def inspect_model_diagnostics(
+    api: httpx.AsyncClient,
+    *,
+    model_id: Optional[int] = None,
+    instance_id: Optional[int] = None,
+    include_logs: bool = True,
+    log_round: LogRound = "auto",
+    include_metrics: bool = True,
+    read_json: Callable[..., Awaitable[dict]],
+    redact: _Redact,
+    mask_params: Callable[[List[str], tuple[str, ...]], List[str]],
+    secrets_fn: Callable[[dict], tuple[str, ...]],
+    gpu_summary: _ResourceSummary,
+    worker_summary: _ResourceSummary,
+    metrics_fetcher: Optional[Callable[[int], Awaitable[dict]]] = None,
+    record_source: Optional[_RecordSource] = None,
+    log_api: Optional[httpx.AsyncClient] = None,
+) -> dict:
+    """Gather model, placement, metrics, and failure evidence in one inspection.
+
+    Args:
+        api: Authorized client for the caller's tenant.
+        model_id: Model to inspect, or discovered from instance_id.
+        instance_id: Explicit focus instance, including healthy instances.
+        include_logs: Read bounded logs for a selected or recently restarted focus.
+        log_round: Which serving attempt to read for the focus.
+        include_metrics: Include metrics when a fetcher is supplied.
+        read_json: Async reader accepting paths relative to /v2 and params.
+        redact: Multiline redactor following fetch_model_instance_logs' contract.
+        mask_params: Parameter redactor accepting known secret values.
+        secrets_fn: Extract known secrets from the fetched resources.
+        gpu_summary: Project a GPU into diagnostic fields.
+        worker_summary: Project a worker into diagnostic fields.
+        metrics_fetcher: Optional async model metrics reader.
+        record_source: Optional provenance callback for log reads.
+        log_api: Streaming client when api buffers responses.
+
+    Returns:
+        A redacted diagnostic bundle with at most twelve projected instances.
+    """
+    if model_id is None and instance_id is None:
+        return {"error": "Specify model_id or instance_id."}
+    explicit = {}
+    if instance_id is not None:
+        explicit = await read_json(api, f"/model-instances/{instance_id}")
+        if model_id is not None and explicit.get("model_id") != model_id:
+            return {"error": "The instance does not belong to the specified model."}
+        model_id = explicit.get("model_id")
+    if model_id is None:
+        return {"error": "The instance has no model_id."}
+
+    model_row, instance_data, metrics = await asyncio.gather(
+        read_json(api, f"/models/{model_id}"),
+        # Page zero reads all instances of this model before prioritizing failures.
+        read_json(api, "/model-instances", params={"model_id": model_id, "page": 0}),
+        _diagnostic_metrics(model_id, metrics_fetcher if include_metrics else None),
+    )
+    instances = sorted(
+        instance_data.get("items", []),
+        key=lambda row: (_instance_priority(row), not row.get("restart_count")),
+    )
+    focus = explicit or next(iter(instances), {})
+    secrets = secrets_fn({"model": model_row, "instances": instances, "focus": focus})
+
+    def redact_diagnostic(text: str) -> str:
+        if secrets:
+            text = mask_params([text], secrets)[0]
+        return redact(text)
+
+    result = {
+        "model": _summarize_model(
+            model_row,
+            focus.get("role"),
+            redact=redact_diagnostic,
+            mask_params=mask_params,
+            secrets=secrets,
+        ),
+        "instance_counts": dict(
+            Counter(row.get("state", "unknown") for row in instances)
+        ),
+        "instances": [
+            summarize_page_instance(row, redact=redact_diagnostic)
+            for row in instances[:12]
+        ],
+    }
+    if metrics is not None:
+        result["metrics"] = metrics
+    if focus:
+        focus = {"cluster_id": model_row.get("cluster_id"), **focus}
+        result["focus_instance"] = _project(focus, _INSTANCE_FIELDS)
+        _state_message(result["focus_instance"], redact_diagnostic)
+        result.update(
+            await _focus_resources(
+                api,
+                focus,
+                include_logs=include_logs
+                and (
+                    instance_id is not None
+                    or _instance_priority(focus) < 3
+                    or focus.get("restart_count")
+                    or log_round != "auto"
+                ),
+                log_round=log_round,
+                read_json=read_json,
+                redact=redact_diagnostic,
+                gpu_summary=gpu_summary,
+                worker_summary=worker_summary,
+                record_source=record_source,
+                log_api=log_api,
+            )
+        )
+        if _instance_priority(focus) < 3:
+            diff = await _healthy_sibling_diff(
+                api,
+                read_json,
+                focus,
+                result.get("gpus", []),
+                gpu_summary,
+                instances=[
+                    {"cluster_id": model_row.get("cluster_id"), **row}
+                    for row in instances
+                ],
+            )
+            if diff is not None:
+                result["healthy_sibling_diff"] = diff
+    state_text = "\n".join(
+        redact_diagnostic(row.get("state_message") or "")
+        for row in (model_row, focus, *instances)
+    )
+    logs = result.get("logs", {})
+    patterns = detect_log_patterns(state_text)
+    if logs.get("log_round") != "previous":
+        patterns = logs.get("detected_patterns", []) + patterns
+    unique_patterns = {}
+    for pattern in patterns:
+        unique_patterns.setdefault(pattern["code"], pattern)
+    if unique_patterns:
+        result["detected_patterns"] = list(unique_patterns.values())[:4]
+    return _redact_diagnostic_fields(result, redact_diagnostic)
+
+
 async def _inspection_logs(
     api: httpx.AsyncClient,
-    instance_id: int,
-    worker_id: Optional[int],
+    instance: dict,
+    log_round: LogRound,
     redact: _Redact,
     record_source: Optional[_RecordSource],
 ) -> dict:
-    if not worker_id:
+    instance_id = instance["id"]
+    if not instance.get("worker_id"):
         return _unavailable(instance_id, "Model instance is not assigned to a worker.")
     try:
         return await fetch_model_instance_logs(
             api,
             instance_id,
+            log_round=log_round,
+            restart_count=instance.get("restart_count", 0),
             max_bytes=AUTO_LOG_MAX_BYTES,
             timeout=LOG_FETCH_TIMEOUT_SECONDS,
             redact=redact,

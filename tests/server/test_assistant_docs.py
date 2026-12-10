@@ -1,8 +1,15 @@
 import json
+from threading import get_ident
 
 import pytest
 
-from gpustack.server.assistant_docs import read_doc, search_docs
+from gpustack.server import assistant_docs
+from gpustack.server.assistant_docs import (
+    read_doc,
+    read_doc_async,
+    search_docs,
+    search_docs_async,
+)
 
 
 def _write_index(root, rows):
@@ -257,3 +264,103 @@ def test_search_refreshes_after_index_changes(tmp_path):
         search_docs("Qwen3-235B", help_dir=tmp_path)["results"][0]["url"]
         == "/help/faq/"
     )
+
+
+@pytest.mark.parametrize(
+    "query, text",
+    [
+        ("显存", "VRAM OOM --gpu-memory-utilization"),
+        ("显存溢出", "VRAM OOM --gpu-memory-utilization"),
+        ("爆显存", "VRAM OOM --gpu-memory-utilization"),
+        ("首字延迟", "TTFT"),
+        ("吞吐", "throughput"),
+        ("分离部署", "disaggregation prefill decode"),
+        ("PD 分离", "disaggregation prefill decode"),
+        ("环境变量", "GPUSTACK_DATA_DIR environment"),
+        ("网关", "gateway Higress"),
+        ("追踪", "tracing trace Tempo"),
+        ("链路", "tracing trace Tempo"),
+        ("压测", "benchmark"),
+        ("基准测试", "benchmark"),
+        ("量化", "quantization"),
+        ("调度", "scheduling placement"),
+    ],
+)
+def test_domain_synonyms_recall_english_docs(tmp_path, query, text):
+    _write_index(tmp_path, [("user-guide/target/", "Configuration", text)])
+    _write_index(tmp_path / "zh", [("unrelated/", "首页", "欢迎使用")])
+    result = search_docs(query, help_dir=tmp_path)
+    assert result["results"][0]["url"] == "/help/user-guide/target/"
+    assert len(json.dumps(result, ensure_ascii=False).encode("utf-8")) <= 1024
+
+
+def test_original_terms_outrank_many_synonym_matches(tmp_path):
+    _write_index(
+        tmp_path,
+        [
+            (
+                "reference/",
+                "VRAM OOM GPU memory utilization",
+                "VRAM OOM --gpu-memory-utilization " * 20,
+            ),
+            ("original/", "Guide", "Context " * 100 + "显存"),
+        ],
+    )
+    result = search_docs("显存", lang="en", help_dir=tmp_path)
+    assert [row["location"] for row in result["results"]] == ["original/", "reference/"]
+
+
+def test_chinese_original_terms_outrank_english_fallback_synonyms(tmp_path):
+    _write_index(tmp_path, [("english/", "VRAM OOM", "--gpu-memory-utilization")])
+    _write_index(tmp_path / "zh", [("chinese/", "参数", "调整显存")])
+    result = search_docs("显存 diagnostics", help_dir=tmp_path)
+    assert result["results"][0]["url"] == "/help/zh/chinese/"
+    assert "/help/english/" in [row["url"] for row in result["results"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["search", "read"])
+async def test_async_docs_offload_cold_index_and_preserve_sync_results(
+    help_dir, monkeypatch, operation
+):
+    loop_thread = get_ident()
+    load_index = assistant_docs._load_index
+    threads = []
+
+    def checked_load(*args, **kwargs):
+        thread = get_ident()
+        assert thread != loop_thread
+        threads.append(thread)
+        return load_index(*args, **kwargs)
+
+    assistant_docs._CACHE.clear()
+    monkeypatch.setattr(assistant_docs, "_load_index", checked_load)
+    if operation == "search":
+        kwargs = dict(
+            category="user-guide",
+            lang="en",
+            limit=1,
+            max_response_bytes=600,
+            help_dir=help_dir,
+        )
+        result = await search_docs_async("压测", **kwargs)
+        sync = search_docs
+        value = "压测"
+    else:
+        kwargs = dict(lang="zh", max_bytes=60, help_dir=help_dir)
+        result = await read_doc_async("user-guide/benchmarking/", **kwargs)
+        sync = read_doc
+        value = "user-guide/benchmarking/"
+    assert threads
+    assert result["available"]
+    monkeypatch.setattr(assistant_docs, "_load_index", load_index)
+    assert result == sync(value, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_async_docs_preserve_missing_index_and_invalid_location(tmp_path):
+    result = await search_docs_async("网关", help_dir=tmp_path)
+    assert result == search_docs("网关", help_dir=tmp_path)
+    assert not result["available"]
+    result = await read_doc_async("../faq/", help_dir=tmp_path)
+    assert result == {"available": False, "error": "Invalid documentation location."}

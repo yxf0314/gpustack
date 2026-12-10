@@ -11,6 +11,8 @@ from threading import Lock
 from typing import Optional
 from urllib.parse import unquote
 
+from starlette.concurrency import run_in_threadpool
+
 _HELP_DIR = Path(__file__).resolve().parents[1] / "help"
 _MISSING = "Offline documentation index is not installed in this server build."
 _PREFIXES = {"en": "/help/", "zh": "/help/zh/"}
@@ -30,6 +32,24 @@ _STOP_WORDS = frozenset(
 )
 _FIELD_WEIGHTS = (5.0, 2.5, 1.0)
 _EXACT_WEIGHT = 6
+_SYNONYM_WEIGHT = 0.45
+_DOMAIN_SYNONYMS = {
+    "显存": ("oom", "vram", "gpu-memory-utilization"),
+    "显存溢出": ("oom", "vram", "gpu-memory-utilization"),
+    "爆显存": ("oom", "vram", "gpu-memory-utilization"),
+    "首字延迟": ("ttft",),
+    "吞吐": ("throughput",),
+    "分离部署": ("disaggregation", "prefill", "decode"),
+    "pd分离": ("disaggregation", "prefill", "decode"),
+    "环境变量": ("gpustack_", "environment"),
+    "网关": ("gateway", "higress"),
+    "追踪": ("tracing", "trace", "tempo"),
+    "链路": ("tracing", "trace", "tempo"),
+    "压测": ("benchmark",),
+    "基准测试": ("benchmark",),
+    "量化": ("quantization",),
+    "调度": ("scheduling", "placement"),
+}
 _CACHE_LOCK = Lock()
 
 
@@ -167,10 +187,28 @@ def _load_index(help_dir: Path, lang: str) -> Optional[_Index]:
         return index
 
 
-def _rank(index: _Index, terms: set[str], category: Optional[str]) -> list:
+def _synonym_terms(query: str, terms: set[str]) -> set[str]:
+    query = "".join(query.lower().split())
+    return {
+        token
+        for phrase, synonyms in _DOMAIN_SYNONYMS.items()
+        if phrase in query
+        for synonym in synonyms
+        for token, _, _ in _tokens(synonym)
+    } - terms
+
+
+def _rank(
+    index: _Index,
+    terms: set[str],
+    category: Optional[str],
+    synonyms: set[str],
+) -> list:
     scores = defaultdict(float)
-    for token in sorted(terms):
+    for token in sorted(terms | synonyms):
         weight = index.idf.get(token, 0)
+        if token in synonyms:
+            weight *= _SYNONYM_WEIGHT
         if token.startswith("="):
             weight *= _EXACT_WEIGHT
         elif len(token) == 1 and _CJK.fullmatch(token):
@@ -180,6 +218,19 @@ def _rank(index: _Index, terms: set[str], category: Optional[str]) -> list:
             if not category or section.category == category:
                 scores[location] += score * weight
     return sorted(scores.items(), key=lambda item: -item[1])
+
+
+def _rank_key(hit: tuple, terms: set[str], synonyms: set[str]) -> tuple:
+    location, score, index = hit
+    if not synonyms:
+        return 0, -score
+    # A shared Han character alone is weaker evidence than a domain synonym.
+    informative = {term for term in terms if len(term) > 1 or not _CJK.fullmatch(term)}
+    original_match = any(
+        location in index.postings.get(term, {}) for term in informative
+    )
+    synonym_match = any(location in index.postings.get(term, {}) for term in synonyms)
+    return (0 if original_match else 1 if synonym_match else 2), -score
 
 
 def _low_relevance(index: _Index, hits: list, terms: set[str]) -> bool:
@@ -275,19 +326,27 @@ def search_docs(
     lang = lang or ("zh" if _CJK.search(query) else "en")
     category = category.strip().lower() if category else None
     terms = {token for token, _, _ in _tokens(query)}
+    synonyms = _synonym_terms(query, terms)
     indexes = []
     hits = []
     index = _load_index(help_dir, lang) if lang in _PREFIXES else None
     if index is not None:
         indexes.append(index)
-        hits.extend((*hit, index) for hit in _rank(index, terms, category))
+        hits.extend((*hit, index) for hit in _rank(index, terms, category, synonyms))
     if lang == "zh" and (index is None or _low_relevance(index, hits, terms)):
         if english := _load_index(help_dir, "en"):
             indexes.append(english)
-            hits.extend((*hit, english) for hit in _rank(english, terms, category))
-            hits.sort(key=lambda hit: -hit[1])
+            hits.extend(
+                (*hit, english) for hit in _rank(english, terms, category, synonyms)
+            )
+    hits.sort(key=lambda hit: _rank_key(hit, terms, synonyms))
     return _search_payload(
-        hits, terms, indexes, category, min(5, max(1, limit)), max_response_bytes
+        hits,
+        terms | synonyms,
+        indexes,
+        category,
+        min(5, max(1, limit)),
+        max_response_bytes,
     )
 
 
@@ -337,3 +396,37 @@ def read_doc(
         "available": available,
         "error": "Documentation section not found." if available else _MISSING,
     }
+
+
+async def search_docs_async(
+    query: str,
+    *,
+    category: Optional[str] = None,
+    lang: Optional[str] = None,
+    limit: int = 5,
+    max_response_bytes: int = 1024,
+    help_dir: Optional[Path] = None,
+) -> dict:
+    """Search documentation with index I/O and ranking off the event loop."""
+    return await run_in_threadpool(
+        search_docs,
+        query,
+        category=category,
+        lang=lang,
+        limit=limit,
+        max_response_bytes=max_response_bytes,
+        help_dir=help_dir,
+    )
+
+
+async def read_doc_async(
+    location: str,
+    *,
+    lang: Optional[str] = None,
+    max_bytes: int = 3072,
+    help_dir: Optional[Path] = None,
+) -> dict:
+    """Read documentation with path resolution and index I/O off the event loop."""
+    return await run_in_threadpool(
+        read_doc, location, lang=lang, max_bytes=max_bytes, help_dir=help_dir
+    )

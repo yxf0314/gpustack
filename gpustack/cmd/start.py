@@ -387,6 +387,19 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         default=get_gpustack_env("TRACE_QUERY_URL"),
     )
     server_group.add_argument(
+        "--log-query-url",
+        help=(
+            "Loki HTTP base URL for querying exported system logs. "
+            "Set GPUSTACK_LOG_QUERY_AUTHORIZATION for HTTPS authentication."
+        ),
+        default=get_gpustack_env("LOG_QUERY_URL"),
+    )
+    server_group.add_argument(
+        "--log-query-ca-file",
+        help="Custom CA bundle for HTTPS Loki queries.",
+        default=get_gpustack_env("LOG_QUERY_CA_FILE"),
+    )
+    server_group.add_argument(
         "--disable-builtin-observability",
         action=OptionalBoolAction,
         help="Disable embedded Grafana and Prometheus services.",
@@ -1077,6 +1090,8 @@ def set_server_options(args, config_data: dict):
         "prometheus_url",
         "grafana_url",
         "trace_query_url",
+        "log_query_url",
+        "log_query_ca_file",
         "grafana_worker_dashboard_uid",
         "grafana_model_dashboard_uid",
     ]
