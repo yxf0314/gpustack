@@ -195,6 +195,7 @@ async def evaluate_models(
     model_specs: List[ModelSpec],
     cluster_id: Optional[int] = None,
     visible_clusters: Optional[SelectOfScalar[int]] = None,
+    replacement_model_id: Optional[int] = None,
 ) -> List[ModelEvaluationResult]:
     """
     Evaluate the compatibility of a list of model specs with the available workers.
@@ -233,6 +234,12 @@ async def evaluate_models(
     families_by_owner = await scheduler.resolve_scheduling_backend_families(
         session, model_instances, targets=model_specs
     )
+    if replacement_model_id is not None:
+        model_instances = [
+            instance
+            for instance in model_instances
+            if instance.model_id != replacement_model_id
+        ]
 
     if len(model_specs) == 1:
         # Sort worker for single-model evaluation only. No need for batch evaluation.
@@ -566,9 +573,7 @@ async def evaluate_model_with_cache(
                 _EVAL_USER_SUPPLIED_BACKEND_PARAMS.reset(token)
             evaluate_cache[cache_key] = result
     except Exception as e:
-        logger.exception(
-            f"Error evaluating model {model.name or model.readable_source}: {e}"
-        )
+        logger.error("Model evaluation failed (%s)", type(e).__name__)
         result = ModelEvaluationResult(
             compatible=False, error=True, error_message=str(e)
         )

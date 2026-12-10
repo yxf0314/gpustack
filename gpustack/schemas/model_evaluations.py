@@ -1,5 +1,5 @@
 from typing import List, Optional, Dict
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from gpustack.schemas.model_sets import ModelSpec
 
@@ -62,6 +62,7 @@ class RoleResourceDemand(BaseModel):
 class ModelEvaluationRequest(BaseModel):
     cluster_id: Optional[int] = None
     model_specs: Optional[List[ModelSpec]] = None
+    replacement_model_id: Optional[int] = Field(default=None, gt=0)
 
     model_config = ConfigDict(protected_namespaces=())
 
