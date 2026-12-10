@@ -35,6 +35,7 @@ from gpustack.routes import (
     probes,
     proxy,
     request_traces,
+    skills,
     source_probe,
     system_diagnostics,
     update,
@@ -634,7 +635,7 @@ api_router.include_router(
     prefix=f"{versioned_prefix}/benchmark-proxy",
 )
 
-# Following routes should not check api scope as it is publicly accessible and used for authentication by external services.
+# Public routes do not require an API scope.
 api_router.include_router(probes.router, tags=["Probes"])
 # Workers retrieve this public-key material before they can authenticate. The
 # registration command's checksum gates what an unverified download may install.
@@ -647,6 +648,8 @@ api_router.include_router(
     prefix="/token-auth",
     include_in_schema=False,
 )
+# Only bundled public skill documentation is served here, with no cluster or tenant data.
+api_router.include_router(skills.router, include_in_schema=False)
 
 api_router.include_router(management_router)
 api_router.include_router(inference_router)
