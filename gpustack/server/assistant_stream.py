@@ -15,7 +15,23 @@ TOOL_MARKUP = re.compile(
     r"<\s*(?:[|｜]+\s*/?\s*D(?:S(?:M(?:L)?)?)?|/?(?:tool_calls?|function_calls|invoke)\b)",
     re.IGNORECASE,
 )
-_THINK = re.compile(r"^<\s*/?\s*(?:think|thinking|reasoning)\s*>$", re.I)
+_THINK = re.compile(r"<\s*(/?)\s*(?:think|thinking|reasoning)\s*>", re.I)
+_TAG_NAMES = (
+    "think",
+    "thinking",
+    "reasoning",
+    "tool_call",
+    "tool_calls",
+    "invoke",
+    "function_calls",
+)
+
+
+def _partial_tag(text: str) -> bool:
+    name = text[1:].strip().removeprefix("/").strip().lower()
+    return any(tag.startswith(name) for tag in _TAG_NAMES) or bool(
+        re.fullmatch(r"[|｜]+\s*/?", name)
+    )
 
 
 class VisibleText:
@@ -29,49 +45,27 @@ class VisibleText:
     async def add(self, text: str):
         if self.markup:
             return
-        self.pending += text
-        while self.pending:
-            start = self.pending.find("<")
-            if start < 0:
-                await self._visible(self.pending)
-                self.pending = ""
-                return
-            await self._visible(self.pending[:start])
-            self.pending = self.pending[start:]
-            if TOOL_MARKUP.match(self.pending):
+        text = self.pending + text
+        self.pending = ""
+        # A comparison must never consume the next opening or closing tag.
+        for match in re.finditer(r"<[^<]*|[^<]+", text):
+            part = match[0]
+            if TOOL_MARKUP.match(part):
                 self.markup = True
-                self.pending = ""
                 return
-            end = self.pending.find(">")
-            if end < 0:
-                if len(self.pending) > 256:
-                    self.pending = ""
+            if tag := _THINK.match(part):
+                self.thinking = not tag[1]
+                part = part[tag.end() :]
+            elif (
+                part.startswith("<") and match.end() == len(text) and _partial_tag(part)
+            ):
+                self.pending = part
                 return
-            tag = self.pending[: end + 1]
-            self.pending = self.pending[end + 1 :]
-            if _THINK.fullmatch(tag):
-                self.thinking = not tag.lstrip("< ").startswith("/")
-            else:
-                await self._visible(tag)
+            await self._visible(part)
 
     async def finish(self):
-        pending = self.pending.lstrip("< ").lstrip("/").lstrip().lower()
-        if (
-            pending
-            and not any(
-                name.startswith(pending)
-                for name in (
-                    "think",
-                    "thinking",
-                    "reasoning",
-                    "tool_call",
-                    "tool_calls",
-                    "invoke",
-                    "function_calls",
-                )
-            )
-            and not self.markup
-        ):
+        # A final variable such as "x < t" can resemble a split tag.
+        if re.fullmatch(r"<\s*\w?\s*", self.pending):
             await self._visible(self.pending)
         self.pending = ""
 
